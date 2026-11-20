@@ -24,6 +24,10 @@ MANUFACTURER_DATA_ID = 0x07D0
 
 RESPONSE_WAIT_TIMEOUT = 60
 
+# Upper bound for dropping a link after a failed handshake. A hung disconnect
+# must not stall the connect loop.
+DISCONNECT_TIMEOUT = 10.0
+
 # The pairing request is a fixed-size frame holding uuid + local_key + device_id,
 # zero-padded to the end. The field widths below are the protocol's own limits and
 # are enforced when the credentials are created, so a corrupt cloud response cannot

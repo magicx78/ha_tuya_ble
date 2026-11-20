@@ -23,6 +23,7 @@ from Crypto.Cipher import AES
 
 from .const import (
     CHARACTERISTIC_NOTIFY,
+    DISCONNECT_TIMEOUT,
     MANUFACTURER_DATA_ID,
     PAIRING_REQUEST_LENGTH,
     SERVICE_UUID,
@@ -588,11 +589,29 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         if client is None:
             return False
         self._client = client
-        return (
+        if (
             await self._try_start_notifications()
             and await self._try_send_device_info()
             and await self._try_send_pairing()
-        )
+        ):
+            return True
+        await self._release_failed_client(client)
+        return False
+
+    async def _release_failed_client(self, client: BleakClientWithServiceCache) -> None:
+        """Drop a link whose handshake failed.
+
+        Tuya BLE devices accept a single connection and stop advertising while
+        it is held, so a leaked link makes the device unreachable for every
+        later attempt until it is power-cycled.
+        """
+        if self._client is client:
+            self._client = None
+        if not client.is_connected:
+            return
+        _LOGGER.debug("%s: Handshake failed, disconnecting", self.address)
+        with suppress(*BLE_CONNECTION_EXCEPTIONS):
+            await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT)
 
     async def _connect_with_retries(self) -> None:
         """Try connecting up to 100 times, raising on failure."""
