@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog],
 and this project adheres to [Semantic Versioning].
 
+## [2.6.1-mx.2] - 2026-11-28
+
+Fork release of [magicx78/ha_tuya_ble](https://github.com/magicx78/ha_tuya_ble): 2.6.1-mx.1 plus the reconnect fixes below. Same `tuya_ble` domain, so existing config entries are kept.
+
+### Fixed
+
+- **Unreachable devices kept the Bluetooth proxies busy**: the background reconnect loop ran rounds of 100 attempts back to back, each holding the connect lock shared by all Tuya BLE devices. It now makes short rounds of 2 attempts with a pause that starts at 60 s and doubles up to 30 min. User commands and updates still make the full number of attempts.
+- **Duplicate reconnect tasks**: a write failure during a reconnect handshake spawned a second reconnect task that skipped the pause and could not be stopped. There is now exactly one reconnect task, and unload cancels it.
+- **Advertisements reset the pause constantly**: an advertisement now wakes the loop and resets the pause only after 3 min of silence (the device really came back) and at most once every 10 min, so a weak device seen by several proxies no longer keeps the loop running.
+- **No reconnect after a failed first update**: a device that was out of range at startup was never retried. The loop now starts, after a pause, when the first update fails, and a round counts as done only when the device is connected and paired.
+- **Dropped link reported as "error code 0"**: awaited responses now fail at once with a dedicated `TuyaBLEConnectionLostError` instead of waiting the full response timeout, and no "Future exception was never retrieved" errors are logged.
+- **Stale disconnect callbacks**: a late disconnect from a client that was already released no longer fails the responses of the current connection.
+- "Connection already in progress" is logged at debug level instead of warning.
+
+### Known limitations
+
+- Advertisement content that changes now and then can still keep the pause short (at most one extra round every 10 min).
+- Unloading the entry may wait for an initial update that is still connecting (at most one connect attempt).
+- A fresh `BLEDevice` is fetched before each attempt, but under Home Assistant the client wrapper picks the proxy by address, so this has little effect.
+
 ## [2.6.1-mx.1] - 2026-10-27
 
 Fork release of [magicx78/ha_tuya_ble](https://github.com/magicx78/ha_tuya_ble): upstream `main` after 2.6.0 plus the changes below. Same `tuya_ble` domain, so existing config entries are kept.
