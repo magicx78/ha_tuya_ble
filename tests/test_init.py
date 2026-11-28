@@ -521,6 +521,55 @@ async def test_async_setup_entry_initial_update_failure_is_suppressed(
     # Awaiting the coroutine directly must not raise.
     await deps["background_tasks"][0]["target"]
     deps["device"].update.assert_awaited_once()
+    # Nothing else retries a device that never paired, so setup must start it.
+    deps["device"].schedule_reconnect.assert_called_once_with()
+    await hass.async_stop()
+
+
+async def test_async_setup_entry_initial_update_success_no_reconnect(
+    hass: HomeAssistant,
+) -> None:
+    """A successful initial update must not start an extra reconnect loop."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Device",
+        data=_make_entry_data(),
+        entry_id="entry2_update_ok",
+    )
+    entry.add_to_hass(hass)
+
+    deps = _patch_deps(hass, product_info=MagicMock())
+    with ExitStack() as stack:
+        for p in deps["patches"]:
+            stack.enter_context(p)
+        assert await async_setup_entry(hass, entry) is True
+
+    await deps["background_tasks"][0]["target"]
+    deps["device"].schedule_reconnect.assert_not_called()
+    await hass.async_stop()
+
+
+async def test_async_setup_entry_wires_fresh_ble_device_callback(
+    hass: HomeAssistant,
+) -> None:
+    """Each connect attempt asks the bluetooth manager for the current device."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Device",
+        data=_make_entry_data(),
+        entry_id="entry2_ble_callback",
+    )
+    entry.add_to_hass(hass)
+
+    deps = _patch_deps(hass, product_info=MagicMock())
+    with ExitStack() as stack:
+        for p in deps["patches"]:
+            stack.enter_context(p)
+        assert await async_setup_entry(hass, entry) is True
+        callback = deps["device"].set_ble_device_callback.call_args.args[0]
+        assert callback() is deps["ble_device"]
+
+    _close_background_tasks(deps)
     await hass.async_stop()
 
 

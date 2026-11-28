@@ -14,7 +14,6 @@ from typing import Any
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from bleak_retry_connector import (
-    BLEAK_BACKOFF_TIME,
     BleakClientWithServiceCache,
     BleakNotFoundError,
     establish_connection,
@@ -26,6 +25,7 @@ from .const import (
     DISCONNECT_TIMEOUT,
     MANUFACTURER_DATA_ID,
     PAIRING_REQUEST_LENGTH,
+    RECONNECT_ROUND_PAUSE,
     SERVICE_UUID,
     DPType,
     TuyaBLECode,
@@ -138,6 +138,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         self.device_manager = device_manager
         self._device_info: TuyaBLEDeviceCredentials | None = None
         self._ble_device = ble_device
+        self._ble_device_callback: Callable[[], BLEDevice | None] | None = None
         self._advertisement_data = advertisement_data
         self._operation_lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
@@ -185,6 +186,25 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         """Update the underlying BLE device and advertisement data after a new scan."""
         self._ble_device = ble_device
         self._advertisement_data = advertisement_data
+
+    def set_ble_device_callback(
+        self, callback: Callable[[], BLEDevice | None] | None
+    ) -> None:
+        """Set a source of a fresh BLEDevice, asked before every connect attempt.
+
+        Home Assistant passes ``bluetooth.async_ble_device_from_address`` here,
+        so each attempt uses the path the bluetooth manager currently knows
+        instead of the one cached from an older advertisement.
+        """
+        self._ble_device_callback = callback
+
+    def _current_ble_device(self) -> BLEDevice:
+        """Return a fresh BLEDevice if one is available, else the cached one."""
+        if self._ble_device_callback is not None:
+            fresh = self._ble_device_callback()
+            if fresh is not None:
+                return fresh
+        return self._ble_device
 
     async def initialize(self) -> None:
         """Initialize the device by loading credentials and decoding advertisements."""
@@ -514,6 +534,9 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         """Handle BLE disconnection: fire callbacks and reconnect."""
         was_paired = self._is_paired
         self._is_paired = False
+        # A dropped link never delivers the awaited responses: fail them now
+        # instead of letting each sender wait the full RESPONSE_WAIT_TIMEOUT.
+        self._cancel_pending_responses()
         self._fire_disconnected_callbacks()
         if self._expected_disconnect:
             _LOGGER.debug(
@@ -638,11 +661,11 @@ class TuyaBLEDevice(TuyaBLEProtocol):
                 _LOGGER.debug("%s: Connecting; RSSI: %s", self.address, self.rssi)
                 client = await establish_connection(
                     BleakClientWithServiceCache,
-                    self._ble_device,
+                    self._current_ble_device(),
                     self.address,
                     self._disconnected,
                     use_services_cache=True,
-                    ble_device_callback=lambda: self._ble_device,
+                    ble_device_callback=self._current_ble_device,
                 )
         except BleakNotFoundError:
             _LOGGER.warning(
@@ -773,8 +796,15 @@ class TuyaBLEDevice(TuyaBLEProtocol):
                 self.address,
                 exc_info=True,
             )
-            await asyncio.sleep(BLEAK_BACKOFF_TIME)
+            # A full round of connect attempts has failed; pause before the
+            # next one so an unreachable device does not keep the proxies and
+            # the global connect lock busy without a break.
+            await asyncio.sleep(RECONNECT_ROUND_PAUSE)
             if self._expected_disconnect:
                 return
             _LOGGER.debug("%s: Reconnecting again", self.address)
             self._schedule_reconnect()
+
+    def schedule_reconnect(self) -> None:
+        """Start the background reconnect loop unless one is already pending."""
+        self._schedule_reconnect()

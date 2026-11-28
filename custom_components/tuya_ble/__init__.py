@@ -125,6 +125,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     manager = OfflineTuyaBLEDeviceManager(credentials)
     device = TuyaBLEDevice(manager, ble_device)
+    # Ask the bluetooth manager for the current path before every connect
+    # attempt; the protocol layer falls back to the cached device on None.
+    device.set_ble_device_callback(
+        lambda: bluetooth.async_ble_device_from_address(hass, address, True)
+    )
     device.initialize_with_credentials(credentials)
 
     # Load the YAML descriptor registry in the executor before the first
@@ -153,11 +158,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             await device.update()
         except BLE_CONNECTION_EXCEPTIONS:
-            # The device may be out of range; the reconnect handling in tuya_ble
-            # takes over from here, so a failed handshake is expected, not fatal.
+            # The device may be out of range, so a failed handshake is expected,
+            # not fatal. Start the reconnect loop explicitly: tuya_ble only
+            # reconnects on its own after a device that was paired drops.
             _LOGGER.debug(
                 "%s: Initial update failed; awaiting reconnect", address, exc_info=True
             )
+            device.schedule_reconnect()
         else:
             _LOGGER.debug("%s: Initial device update finished", address)
 
