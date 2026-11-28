@@ -80,10 +80,10 @@ class TuyaBLEProtocolSendMixin:
         """Return the RSSI if connected."""
         return None
 
-    async def _ensure_connected(self) -> None:
+    async def _ensure_connected(self, background: bool = False) -> None:
         """Ensure BLE connection is established."""
 
-    async def _reconnect(self) -> None:
+    async def _reconnect(self, delay: float = 0.0) -> None:
         """Attempt reconnection."""
 
     def _disconnected(self, client: Any) -> None:
@@ -355,25 +355,24 @@ class TuyaBLEProtocolSendMixin:
         )
         return task
 
-    def _schedule_reconnect(self) -> None:
+    def _schedule_reconnect(self, delay: float = 0.0) -> None:
         """Ensure exactly one reconnect task is pending.
 
         A failed GATT write reaches both `_disconnected()` and the
-        `_send_packets_locked()` error handler, and each failed `_reconnect`
-        reschedules itself, so without this guard the population doubles on
-        every event. Skipped once an intentional disconnect is expected.
+        `_send_packets_locked()` error handler, so without this guard the
+        population doubles on every event. A call from inside the reconnect
+        task itself, e.g. a write failing during its handshake, is a no-op:
+        that task loops on its own, and replacing it would skip its pause and
+        leave a task `stop()` cannot cancel. Skipped once an intentional
+        disconnect is expected.
         """
         if self._expected_disconnect:
             return
         pending = self._reconnect_task
-        if (
-            pending is not None
-            and pending is not asyncio.current_task()
-            and not pending.done()
-        ):
+        if pending is not None and not pending.done():
             return
         self._reconnect_task = self._spawn_background_task(
-            self._reconnect(), "reconnect task"
+            self._reconnect(delay), "reconnect task"
         )
 
     def _schedule_resend(self, packets: list[bytes]) -> None:
@@ -445,6 +444,11 @@ class TuyaBLEProtocolSendMixin:
         finally:
             if future is not None:
                 self._input_expected_responses.pop(seq_num, None)
+                # A failed write fails the future via `_disconnected()` before
+                # anyone awaits it; retrieve the exception so asyncio does not
+                # log "Future exception was never retrieved" at ERROR.
+                if future.done() and not future.cancelled():
+                    future.exception()
 
         return result
 

@@ -59,6 +59,13 @@ class TuyaBLEDeviceError(TuyaBLEError):
         super().__init__(f"BLE device returned error code {code}")
 
 
+class TuyaBLEConnectionLostError(TuyaBLEError):
+    """Raised for an awaited response when the BLE link drops before it arrives."""
+
+    def __init__(self) -> None:
+        super().__init__("BLE connection lost before the device responded")
+
+
 class TuyaBLEResponseTimeoutError(TuyaBLEError):
     """Raised when a sent packet gets no response before the timeout.
 

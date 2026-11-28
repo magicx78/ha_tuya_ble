@@ -25,6 +25,8 @@ from .const import (
     DISCONNECT_TIMEOUT,
     MANUFACTURER_DATA_ID,
     PAIRING_REQUEST_LENGTH,
+    RECONNECT_PAUSE_MAX,
+    RECONNECT_ROUND_ATTEMPTS,
     RECONNECT_ROUND_PAUSE,
     SERVICE_UUID,
     DPType,
@@ -32,7 +34,7 @@ from .const import (
     TuyaBLEDataPointType,
 )
 from .datapoints import TuyaBLEDataPoint, TuyaBLEDataPoints
-from .exceptions import TuyaBLEDeviceError
+from .exceptions import TuyaBLEConnectionLostError, TuyaBLEDeviceError
 from .manager import AbstractTuyaBLEDeviceManager, TuyaBLEDeviceCredentials
 from .protocol_mixin import (
     BLE_CONNECTION_EXCEPTIONS,
@@ -177,24 +179,33 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         self._status_range: dict[str, TuyaBLEDeviceFunction] = {}
 
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._reconnect_pause = RECONNECT_ROUND_PAUSE
+        self._reconnect_wake: asyncio.Event | None = None
         self._resend_task: asyncio.Task[None] | None = None
         self._send_response_tasks: set[asyncio.Task[None]] = set()
 
     def set_ble_device_and_advertisement_data(
         self, ble_device: BLEDevice, advertisement_data: AdvertisementData
     ) -> None:
-        """Update the underlying BLE device and advertisement data after a new scan."""
+        """Update the underlying BLE device and advertisement data after a new scan.
+
+        The device is in range again, so the background reconnect loop starts
+        over with its shortest pause and ends a pause that is running now.
+        """
         self._ble_device = ble_device
         self._advertisement_data = advertisement_data
+        self._reset_reconnect_backoff()
 
     def set_ble_device_callback(
         self, callback: Callable[[], BLEDevice | None] | None
     ) -> None:
         """Set a source of a fresh BLEDevice, asked before every connect attempt.
 
-        Home Assistant passes ``bluetooth.async_ble_device_from_address`` here,
-        so each attempt uses the path the bluetooth manager currently knows
-        instead of the one cached from an older advertisement.
+        Home Assistant passes ``bluetooth.async_ble_device_from_address`` here.
+        Under Home Assistant this changes little: its client wrapper picks the
+        proxy by address when it connects, and bleak-retry-connector 4.7.1
+        does not read ``ble_device_callback``. It is kept because it is
+        harmless, and a plain bleak client does connect to the device given.
         """
         self._ble_device_callback = callback
 
@@ -532,6 +543,11 @@ class TuyaBLEDevice(TuyaBLEProtocol):
 
     def _disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Handle BLE disconnection: fire callbacks and reconnect."""
+        if self._client is not None and client is not self._client:
+            # A late callback from a client already released, e.g. after a
+            # failed handshake: it must not fail the current link's responses.
+            _LOGGER.debug("%s: Ignoring disconnect of a stale client", self.address)
+            return
         was_paired = self._is_paired
         self._is_paired = False
         # A dropped link never delivers the awaited responses: fail them now
@@ -578,13 +594,17 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         self._input_expected_responses.clear()
         for seq_num, future in pending:
             if not future.done():
-                future.set_exception(TuyaBLEDeviceError(0))
+                future.set_exception(TuyaBLEConnectionLostError())
             _LOGGER.debug(
                 "%s: Cancelled pending response for packet #%s", self.address, seq_num
             )
 
-    async def _ensure_connected(self) -> None:
-        """Ensure connection to device is established."""
+    async def _ensure_connected(self, background: bool = False) -> None:
+        """Ensure connection to device is established.
+
+        ``background`` marks a round of the reconnect loop: it makes only
+        RECONNECT_ROUND_ATTEMPTS attempts and leaves the error log to the loop.
+        """
         if self._expected_disconnect:
             return
         if self._connect_lock.locked():
@@ -599,7 +619,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         async with self._connect_lock:
             if self._is_ready():
                 return
-            await self._connect_with_retries()
+            await self._connect_with_retries(background)
         self._log_connection_status()
 
     def _is_ready(self) -> bool:
@@ -636,18 +656,25 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         with suppress(*BLE_CONNECTION_EXCEPTIONS):
             await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT)
 
-    async def _connect_with_retries(self) -> None:
-        """Try connecting up to 100 times, raising on failure."""
-        for _ in range(100):
+    async def _connect_with_retries(self, background: bool = False) -> None:
+        """Try connecting up to 100 times, raising on failure.
+
+        A background reconnect round makes only RECONNECT_ROUND_ATTEMPTS
+        attempts and logs its failure at debug level; the loop warns instead.
+        """
+        attempts = RECONNECT_ROUND_ATTEMPTS if background else 100
+        for _ in range(attempts):
             if self._expected_disconnect:
                 return
             if await self._try_connect_and_configure():
                 return
         if self._expected_disconnect:
             return
-        _LOGGER.error(
-            "%s: Connecting, all attempts failed; RSSI: %s",
+        _LOGGER.log(
+            logging.DEBUG if background else logging.ERROR,
+            "%s: Connecting, all %s attempts failed; RSSI: %s",
             self.address,
+            attempts,
             self.rssi,
         )
         raise BleakNotFoundError()
@@ -771,40 +798,71 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             return
         if self._is_paired:
             _LOGGER.debug("%s: Successfully connected", self.address)
+            self._reset_reconnect_backoff()
             self._fire_connected_callbacks()
         else:
             _LOGGER.error("%s: Connected but not paired", self.address)
 
-    async def _reconnect(self) -> None:
-        """Attempt reconnection with exponential backoff, retrying on BLE errors."""
+    async def _reconnect(self, delay: float = 0.0) -> None:
+        """Reconnect in short rounds with a growing pause between them.
+
+        Each round makes RECONNECT_ROUND_ATTEMPTS connect attempts. After a
+        failed round the loop pauses, starting at RECONNECT_ROUND_PAUSE and
+        doubling up to RECONNECT_PAUSE_MAX; an advertisement from the device
+        resets the pause and ends it early. ``delay`` pauses before the first
+        round. The loop stays inside this one task and never reschedules.
+        """
+        pause = delay
+        while not self._expected_disconnect:
+            if pause > 0:
+                await self._wait_reconnect_pause(pause)
+                if self._expected_disconnect:
+                    return
+            if await self._reconnect_round():
+                return
+            pause = self._reconnect_pause
+            self._reconnect_pause = min(pause * 2, RECONNECT_PAUSE_MAX)
+            _LOGGER.warning(
+                "%s: Reconnect failed, retrying in %.0f s", self.address, pause
+            )
+
+    async def _reconnect_round(self) -> bool:
+        """Run one background connect round. Returns True unless it failed."""
         _LOGGER.debug("%s: Reconnect, ensuring connection", self.address)
         async with self._seq_num_lock:
             self._current_seq_num = 1
         try:
-            if self._expected_disconnect:
-                return
-            await self._ensure_connected()
-            if self._expected_disconnect:
-                return
-            _LOGGER.debug("%s: Reconnect, connection ensured", self.address)
+            await self._ensure_connected(background=True)
         except BLE_CONNECTION_EXCEPTIONS:
             # Includes TuyaBLEError, e.g. no session key or no device info: the
             # device stays unreachable until those are resolved, so keep retrying
-            # rather than leaving it permanently disconnected.
-            _LOGGER.warning(
-                "%s: Reconnect failed, retrying",
-                self.address,
-                exc_info=True,
-            )
-            # A full round of connect attempts has failed; pause before the
-            # next one so an unreachable device does not keep the proxies and
-            # the global connect lock busy without a break.
-            await asyncio.sleep(RECONNECT_ROUND_PAUSE)
-            if self._expected_disconnect:
-                return
-            _LOGGER.debug("%s: Reconnecting again", self.address)
-            self._schedule_reconnect()
+            # rather than leaving it permanently disconnected. The traceback is
+            # logged at debug level only, so the loop warns once per round.
+            _LOGGER.debug("%s: Reconnect round failed", self.address, exc_info=True)
+            return False
+        _LOGGER.debug("%s: Reconnect, connection ensured", self.address)
+        return True
 
-    def schedule_reconnect(self) -> None:
-        """Start the background reconnect loop unless one is already pending."""
-        self._schedule_reconnect()
+    async def _wait_reconnect_pause(self, delay: float) -> None:
+        """Wait up to ``delay`` seconds; `_reset_reconnect_backoff` ends it early."""
+        wake = asyncio.Event()
+        self._reconnect_wake = wake
+        try:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wake.wait(), delay)
+        finally:
+            self._reconnect_wake = None
+
+    def _reset_reconnect_backoff(self) -> None:
+        """Start the reconnect pause over at its base value and end a running one."""
+        self._reconnect_pause = RECONNECT_ROUND_PAUSE
+        if self._reconnect_wake is not None:
+            self._reconnect_wake.set()
+
+    def schedule_reconnect(self, delay: float = 0.0) -> None:
+        """Start the background reconnect loop unless one is already pending.
+
+        ``delay`` pauses before the first round, e.g. after a caller has just
+        run a full connect round of its own.
+        """
+        self._schedule_reconnect(delay)

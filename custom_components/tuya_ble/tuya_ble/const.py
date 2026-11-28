@@ -28,10 +28,16 @@ RESPONSE_WAIT_TIMEOUT = 60
 # must not stall the connect loop.
 DISCONNECT_TIMEOUT = 10.0
 
-# Pause between two failed reconnect rounds (each round is up to 100 connect
-# attempts), so an unreachable device does not occupy the Bluetooth proxies
-# without a break.
+# The background reconnect loop runs short rounds of RECONNECT_ROUND_ATTEMPTS
+# connect attempts. Every attempt holds the connect lock shared by all Tuya BLE
+# devices, so a long round of an unreachable device blocks the others. After a
+# failed round the loop pauses RECONNECT_ROUND_PAUSE seconds, doubling after
+# every further failed round up to RECONNECT_PAUSE_MAX. An advertisement from
+# the device or a successful connection resets the pause to its base value.
+# A command or update started by the user still makes its full 100 attempts.
+RECONNECT_ROUND_ATTEMPTS = 2
 RECONNECT_ROUND_PAUSE = 60.0
+RECONNECT_PAUSE_MAX = 1800.0
 
 # The pairing request is a fixed-size frame holding uuid + local_key + device_id,
 # zero-padded to the end. The field widths below are the protocol's own limits and

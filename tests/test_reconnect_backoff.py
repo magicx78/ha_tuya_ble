@@ -1,4 +1,4 @@
-"""Reconnect behaviour: fresh BLEDevice per attempt, fast failure, round pause.
+"""Reconnect behaviour: short background rounds, growing pause, fast failure.
 
 A lamp once stayed unavailable for days because every attempt went through a
 proxy that could not reach it. These tests pin the protocol-layer pieces that
@@ -8,15 +8,26 @@ keep a failing path from being hammered and stop dead links from stalling.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakError
+from bleak_retry_connector import BleakNotFoundError
 import pytest
 
-from custom_components.tuya_ble.tuya_ble.const import RECONNECT_ROUND_PAUSE
-from custom_components.tuya_ble.tuya_ble.exceptions import TuyaBLEDeviceError
+from custom_components.tuya_ble.tuya_ble.const import (
+    RECONNECT_PAUSE_MAX,
+    RECONNECT_ROUND_ATTEMPTS,
+    RECONNECT_ROUND_PAUSE,
+    TuyaBLECode,
+)
+from custom_components.tuya_ble.tuya_ble.exceptions import (
+    TuyaBLEConnectionLostError,
+    TuyaBLEError,
+)
 
 from .conftest import FakeBleakClient, FakeBLEManager, make_credentials, make_device
 
@@ -25,6 +36,24 @@ pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
 
 def _fresh() -> BLEDevice:
     return BLEDevice("AA:BB:CC:DD:EE:FF", "fresh", {"source": "proxy"})
+
+
+def _advertise(dev: Any) -> None:
+    """Deliver an advertisement the way the HA bluetooth callback does."""
+    dev.set_ble_device_and_advertisement_data(
+        dev._ble_device, cast(AdvertisementData, dev._advertisement_data)
+    )
+
+
+def _failing_write_client() -> FakeBleakClient:
+    """Return a connected fake client whose every GATT write fails."""
+    client = FakeBleakClient(is_connected=True)
+
+    async def fail_write(char: str, data: bytes, resp: bool) -> None:
+        raise OSError("write failed")
+
+    client.write_gatt_char = fail_write  # type: ignore[assignment]
+    return client
 
 
 def test_current_ble_device_without_callback_uses_cached() -> None:
@@ -77,25 +106,140 @@ async def test_unexpected_disconnect_fails_pending_responses_at_once() -> None:
     dev._disconnected(dev._client)
 
     assert future.done()
-    with pytest.raises(TuyaBLEDeviceError):
+    # A dedicated error, still caught by every TuyaBLEError handler.
+    with pytest.raises(TuyaBLEConnectionLostError):
         future.result()
+    assert issubclass(TuyaBLEConnectionLostError, TuyaBLEError)
     assert dev._input_expected_responses == {}
+
+
+# --- Finding 1: short background rounds with a growing pause ---------------
+
+
+async def test_background_round_makes_only_a_few_attempts() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    with (
+        patch.object(dev, "_try_connect_and_configure", return_value=False) as tries,
+        pytest.raises(BleakNotFoundError),
+    ):
+        await dev._ensure_connected(background=True)
+
+    assert tries.await_count == RECONNECT_ROUND_ATTEMPTS
+
+
+async def test_user_update_still_makes_the_full_hundred_attempts() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    with (
+        patch.object(dev, "_try_connect_and_configure", return_value=False) as tries,
+        pytest.raises(BleakNotFoundError),
+    ):
+        await dev.update()
+
+    assert tries.await_count == 100
+
+
+def _run_failing_rounds(
+    dev: Any, rounds: int, on_pause: Any = None
+) -> tuple[list[float], Any, Any]:
+    """Patch a reconnect loop whose rounds all fail; stop after `rounds` pauses."""
+    pauses: list[float] = []
+
+    async def record_pause(delay: float) -> None:
+        pauses.append(delay)
+        if on_pause is not None:
+            on_pause(len(pauses))
+        if len(pauses) >= rounds:
+            dev._expected_disconnect = True
+
+    ensure = patch.object(dev, "_ensure_connected", side_effect=BleakError("down"))
+    wait = patch.object(dev, "_wait_reconnect_pause", side_effect=record_pause)
+    return pauses, ensure, wait
 
 
 async def test_failed_reconnect_round_pauses_before_next_round() -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
+    pauses, ensure, wait = _run_failing_rounds(dev, 1)
     with (
-        patch.object(dev, "_ensure_connected", side_effect=BleakError("down")),
-        patch(
-            "custom_components.tuya_ble.tuya_ble.base.asyncio.sleep",
-            new_callable=AsyncMock,
-        ) as sleep,
-        patch.object(dev, "_schedule_reconnect") as schedule,
+        ensure as ensure_mock,
+        wait,
+        patch.object(dev, "_spawn_background_task") as spawn,
     ):
         await dev._reconnect()
 
-    sleep.assert_awaited_once_with(RECONNECT_ROUND_PAUSE)
-    schedule.assert_called_once()
+    assert pauses == [RECONNECT_ROUND_PAUSE]
+    assert ensure_mock.await_count == 1
+    ensure_mock.assert_awaited_with(background=True)
+    # The loop runs inside its own task and never starts another one.
+    spawn.assert_not_called()
+
+
+async def test_reconnect_pause_doubles_up_to_the_cap() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    pauses, ensure, wait = _run_failing_rounds(dev, 8)
+    with ensure, wait:
+        await dev._reconnect()
+
+    expected: list[float] = []
+    pause = RECONNECT_ROUND_PAUSE
+    for _ in range(8):
+        expected.append(pause)
+        pause = min(pause * 2, RECONNECT_PAUSE_MAX)
+    assert pauses == expected
+    assert pauses[-1] == RECONNECT_PAUSE_MAX
+
+
+async def test_advertisement_resets_the_reconnect_pause() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+
+    def advertise_in_third_pause(count: int) -> None:
+        if count == 3:
+            _advertise(dev)
+
+    pauses, ensure, wait = _run_failing_rounds(dev, 4, advertise_in_third_pause)
+    with ensure, wait:
+        await dev._reconnect()
+
+    base = RECONNECT_ROUND_PAUSE
+    assert pauses == [base, base * 2, base * 4, base]
+
+
+async def test_advertisement_ends_a_running_pause_early() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    pause = asyncio.ensure_future(dev._wait_reconnect_pause(3600))
+    await asyncio.sleep(0)
+    assert not pause.done()
+
+    _advertise(dev)
+
+    await asyncio.wait_for(pause, 1)
+
+
+async def test_successful_connection_resets_the_reconnect_pause() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    dev._reconnect_pause = RECONNECT_PAUSE_MAX
+    dev._client = cast(Any, FakeBleakClient(is_connected=True))
+    dev._is_paired = True
+
+    dev._log_connection_status()
+
+    assert dev._reconnect_pause == RECONNECT_ROUND_PAUSE
+
+
+async def test_failed_round_warning_has_no_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    _pauses, ensure, wait = _run_failing_rounds(dev, 3)
+    with caplog.at_level(logging.DEBUG), ensure, wait:
+        await dev._reconnect()
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.WARNING and "Reconnect" in r.getMessage()
+    ]
+    assert len(warnings) == 3
+    assert all(r.exc_info is None for r in warnings)
 
 
 async def test_no_new_round_when_stopped_during_pause() -> None:
@@ -105,23 +249,46 @@ async def test_no_new_round_when_stopped_during_pause() -> None:
         dev._expected_disconnect = True
 
     with (
-        patch.object(dev, "_ensure_connected", side_effect=BleakError("down")),
-        patch(
-            "custom_components.tuya_ble.tuya_ble.base.asyncio.sleep",
-            side_effect=stop_during_pause,
-        ),
-        patch.object(dev, "_schedule_reconnect") as schedule,
+        patch.object(
+            dev, "_ensure_connected", side_effect=BleakError("down")
+        ) as ensure,
+        patch.object(dev, "_wait_reconnect_pause", side_effect=stop_during_pause),
     ):
         await dev._reconnect()
 
-    schedule.assert_not_called()
+    assert ensure.await_count == 1
+
+
+# --- Finding 2: setup starts the loop with a pause, not a second round ------
+
+
+async def test_schedule_reconnect_with_delay_pauses_before_first_round() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    order: list[str] = []
+
+    async def pause(delay: float) -> None:
+        order.append(f"pause {delay}")
+
+    async def ensure(**_kwargs: Any) -> None:
+        order.append("round")
+
+    with (
+        patch.object(dev, "_wait_reconnect_pause", side_effect=pause),
+        patch.object(dev, "_ensure_connected", side_effect=ensure),
+    ):
+        dev.schedule_reconnect(RECONNECT_ROUND_PAUSE)
+        task = dev._reconnect_task
+        assert task is not None
+        await task
+
+    assert order == [f"pause {RECONNECT_ROUND_PAUSE}", "round"]
 
 
 async def test_public_schedule_reconnect_starts_one_loop() -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     started = asyncio.Event()
 
-    async def fake_reconnect() -> None:
+    async def fake_reconnect(_delay: float = 0.0) -> None:
         started.set()
         await asyncio.sleep(3600)
 
@@ -135,3 +302,109 @@ async def test_public_schedule_reconnect_starts_one_loop() -> None:
 
     assert first is not None
     assert first.cancelled()
+
+
+# --- Finding 3: a handshake write failure never forks the reconnect task ----
+
+
+async def test_handshake_write_failure_keeps_a_single_reconnect_task() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    dev.initialize_with_credentials(make_credentials())
+    in_pause = asyncio.Event()
+
+    async def establish() -> FakeBleakClient:
+        return _failing_write_client()
+
+    async def long_pause(_delay: float) -> None:
+        in_pause.set()
+        await asyncio.sleep(3600)
+
+    with (
+        patch.object(dev, "_try_establish_connection", side_effect=establish),
+        patch.object(dev, "_wait_reconnect_pause", side_effect=long_pause),
+        patch.object(
+            dev, "_spawn_background_task", wraps=dev._spawn_background_task
+        ) as spawn,
+    ):
+        dev.schedule_reconnect()
+        first = dev._reconnect_task
+        await asyncio.wait_for(in_pause.wait(), 1)
+
+        assert dev._reconnect_task is first
+        assert [c.args[1] for c in spawn.call_args_list] == ["reconnect task"]
+
+        await dev.stop()
+
+    assert first is not None
+    assert first.cancelled()
+
+
+# --- Finding 4: a failed write leaves no unretrieved future exception -------
+
+
+async def test_failed_write_leaves_no_unretrieved_future_exception() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    dev.initialize_with_credentials(make_credentials())
+    dev._client = cast(Any, _failing_write_client())
+    futures: list[asyncio.Future[int]] = []
+
+    class RecordingDict(dict[int, asyncio.Future[int]]):
+        def __setitem__(self, key: int, value: asyncio.Future[int]) -> None:
+            futures.append(value)
+            super().__setitem__(key, value)
+
+    dev._input_expected_responses = RecordingDict()
+
+    with (
+        patch.object(dev, "_schedule_reconnect"),
+        pytest.raises(BleakError),
+    ):
+        await dev._send_packet_while_connected(
+            TuyaBLECode.FUN_SENDER_DEVICE_INFO, b"", 0, True
+        )
+
+    assert len(futures) == 1
+    assert futures[0].done()
+    # asyncio logs "Future exception was never retrieved" at ERROR exactly when
+    # this flag is still set as the future is garbage-collected.
+    assert not futures[0]._log_traceback
+
+
+# --- Finding 7: a late disconnect from a released client is ignored ---------
+
+
+async def test_disconnect_from_stale_client_is_ignored() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    stale = FakeBleakClient(is_connected=False)
+    current = FakeBleakClient(is_connected=True)
+    dev._client = cast(Any, current)
+    dev._is_paired = True
+    future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    dev._input_expected_responses[3] = future
+    fired: list[int] = []
+    dev.register_disconnected_callback(lambda: fired.append(1))
+
+    with patch.object(dev, "_schedule_reconnect") as schedule:
+        dev._disconnected(cast(Any, stale))
+
+    assert not future.done()
+    assert dev._input_expected_responses == {3: future}
+    assert dev._client is current
+    assert dev._is_paired is True
+    assert fired == []
+    schedule.assert_not_called()
+    future.cancel()
+
+
+async def test_disconnect_with_no_current_client_still_runs() -> None:
+    """A drop after the client was cleared, e.g. during stop(), still counts."""
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    dev._expected_disconnect = True
+    dev._is_paired = True
+    fired: list[int] = []
+    dev.register_disconnected_callback(lambda: fired.append(1))
+
+    dev._disconnected(cast(Any, FakeBleakClient(is_connected=False)))
+
+    assert dev._is_paired is False
+    assert fired == [1]

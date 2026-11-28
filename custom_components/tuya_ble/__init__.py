@@ -38,6 +38,7 @@ from .tuya_ble import (
     TuyaBLEDevice,
     TuyaBLEDeviceCredentials,
 )
+from .tuya_ble.const import RECONNECT_ROUND_PAUSE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -160,11 +161,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except BLE_CONNECTION_EXCEPTIONS:
             # The device may be out of range, so a failed handshake is expected,
             # not fatal. Start the reconnect loop explicitly: tuya_ble only
-            # reconnects on its own after a device that was paired drops.
+            # reconnects on its own after a device that was paired drops. The
+            # update has just run a full connect round, so pause first.
             _LOGGER.debug(
                 "%s: Initial update failed; awaiting reconnect", address, exc_info=True
             )
-            device.schedule_reconnect()
+            device.schedule_reconnect(RECONNECT_ROUND_PAUSE)
         else:
             _LOGGER.debug("%s: Initial device update finished", address)
 

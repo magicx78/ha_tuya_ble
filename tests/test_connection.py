@@ -351,19 +351,20 @@ async def test_reconnect_success() -> None:
 
 
 async def test_reconnect_with_bleak_error() -> None:
-    """Back off and retry on BLEAK_EXCEPTIONS."""
+    """Back off and retry on BLEAK_EXCEPTIONS, inside the same task."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     with (
         patch.object(
             dev,
             "_ensure_connected",
-            side_effect=BleakError("test"),
-        ),
+            side_effect=[BleakError("test"), None],
+        ) as ensure,
+        patch.object(dev, "_wait_reconnect_pause"),
         patch("asyncio.create_task", side_effect=_close_task) as mock_task,
-        patch("asyncio.sleep"),
     ):
         await dev._reconnect()
-        mock_task.assert_called()
+    assert ensure.await_count == 2
+    mock_task.assert_not_called()
 
 
 async def test_raises_after_all_retries_fail() -> None:
@@ -426,7 +427,7 @@ async def test_expected_disconnect_after_ensure() -> None:
     dev._client = FakeBleakClient(is_connected=True)  # type: ignore[assignment]
     dev._is_paired = True
 
-    async def set_disconnect() -> None:
+    async def set_disconnect(**_kwargs: object) -> None:
         dev._expected_disconnect = True
 
     with patch.object(dev, "_ensure_connected", side_effect=set_disconnect):
@@ -439,7 +440,7 @@ async def test_bleak_error_retries() -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     call_count = 0
 
-    async def fail_then_succeed() -> None:
+    async def fail_then_succeed(**_kwargs: object) -> None:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -465,11 +466,14 @@ async def test_no_retry_when_disconnect_during_backoff() -> None:
             dev,
             "_ensure_connected",
             side_effect=BleakError("test"),
+        ) as ensure,
+        patch.object(
+            dev, "_wait_reconnect_pause", side_effect=set_disconnect_during_backoff
         ),
-        patch("asyncio.sleep", side_effect=set_disconnect_during_backoff),
         patch("asyncio.create_task", side_effect=_close_task) as mock_task,
     ):
         await dev._reconnect()
+    assert ensure.await_count == 1
     mock_task.assert_not_called()
 
 
@@ -1023,12 +1027,13 @@ async def test_reconnect_retries_after_tuya_error() -> None:
     """A TuyaBLEError during reconnect must be retried, not terminate the loop."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     with (
-        patch.object(dev, "_ensure_connected", side_effect=TuyaBLEDeviceError(0)),
-        patch("asyncio.sleep"),
-        patch("asyncio.create_task", side_effect=_close_task) as mock_task,
+        patch.object(
+            dev, "_ensure_connected", side_effect=[TuyaBLEDeviceError(0), None]
+        ) as ensure,
+        patch.object(dev, "_wait_reconnect_pause"),
     ):
         await dev._reconnect()
-    mock_task.assert_called()
+    assert ensure.await_count == 2
 
 
 async def test_reconnect_retries_after_attribute_error_is_not_swallowed() -> None:

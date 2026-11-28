@@ -38,6 +38,7 @@ from custom_components.tuya_ble.const import (
 from custom_components.tuya_ble.device_registry import DeviceEntities, EntityDescriptor
 from custom_components.tuya_ble.devices import get_product_info_by_ids
 from custom_components.tuya_ble.entity import _find_legacy_keys, _resolve_unique_id
+from custom_components.tuya_ble.tuya_ble.const import RECONNECT_ROUND_PAUSE
 
 
 class FakeBLEAddress:
@@ -521,8 +522,9 @@ async def test_async_setup_entry_initial_update_failure_is_suppressed(
     # Awaiting the coroutine directly must not raise.
     await deps["background_tasks"][0]["target"]
     deps["device"].update.assert_awaited_once()
-    # Nothing else retries a device that never paired, so setup must start it.
-    deps["device"].schedule_reconnect.assert_called_once_with()
+    # Nothing else retries a device that never paired, so setup must start it,
+    # but with a pause first: the failed update has already run a full round.
+    deps["device"].schedule_reconnect.assert_called_once_with(RECONNECT_ROUND_PAUSE)
     await hass.async_stop()
 
 
@@ -563,11 +565,14 @@ async def test_async_setup_entry_wires_fresh_ble_device_callback(
 
     deps = _patch_deps(hass, product_info=MagicMock())
     with ExitStack() as stack:
-        for p in deps["patches"]:
-            stack.enter_context(p)
+        mocks = [stack.enter_context(p) for p in deps["patches"]]
+        from_address = mocks[0]
         assert await async_setup_entry(hass, entry) is True
         callback = deps["device"].set_ble_device_callback.call_args.args[0]
+        from_address.reset_mock()
         assert callback() is deps["ble_device"]
+        # Only a connectable path is useful for a connect attempt.
+        from_address.assert_called_once_with(hass, "AA:BB:CC:DD:EE:FF", True)
 
     _close_background_tasks(deps)
     await hass.async_stop()
