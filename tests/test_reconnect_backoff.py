@@ -19,9 +19,11 @@ from bleak_retry_connector import BleakNotFoundError
 import pytest
 
 from custom_components.tuya_ble.tuya_ble.const import (
+    RECONNECT_ADVERT_SILENCE,
     RECONNECT_PAUSE_MAX,
     RECONNECT_ROUND_ATTEMPTS,
     RECONNECT_ROUND_PAUSE,
+    RECONNECT_WAKE_MIN_GAP,
     TuyaBLECode,
 )
 from custom_components.tuya_ble.tuya_ble.exceptions import (
@@ -43,6 +45,22 @@ def _advertise(dev: Any) -> None:
     dev.set_ble_device_and_advertisement_data(
         dev._ble_device, cast(AdvertisementData, dev._advertisement_data)
     )
+
+
+class _Clock:
+    """Loop time the test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _make_ready(dev: Any) -> None:
+    """Leave the device connected and paired, as a successful round does."""
+    dev._client = FakeBleakClient(is_connected=True)
+    dev._is_paired = True
 
 
 def _failing_write_client() -> FakeBleakClient:
@@ -188,30 +206,99 @@ async def test_reconnect_pause_doubles_up_to_the_cap() -> None:
     assert pauses[-1] == RECONNECT_PAUSE_MAX
 
 
-async def test_advertisement_resets_the_reconnect_pause() -> None:
+async def test_steady_advertisements_do_not_stop_the_pause_growing() -> None:
+    """Two proxies relaying a weak lamp all the time must not reset anything."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
+    clock = _Clock()
+    pauses: list[float] = []
+    rounds = 8
 
-    def advertise_in_third_pause(count: int) -> None:
+    async def pause_with_advert_stream(delay: float) -> None:
+        pauses.append(delay)
+        wake = asyncio.Event()
+        dev._reconnect_wake = wake
+        end = clock.now + delay
+        while clock.now < end:
+            clock.now += 10
+            _advertise(dev)
+        dev._reconnect_wake = None
+        # A pause an advertisement woke would have ended early.
+        assert not wake.is_set()
+        if len(pauses) >= rounds:
+            dev._expected_disconnect = True
+
+    with (
+        patch.object(dev, "_now", side_effect=clock),
+        patch.object(dev, "_ensure_connected", side_effect=BleakError("down")),
+        patch.object(
+            dev, "_wait_reconnect_pause", side_effect=pause_with_advert_stream
+        ),
+    ):
+        _advertise(dev)  # the stream is already running when the loop starts
+        await dev._reconnect()
+
+    expected: list[float] = []
+    pause = RECONNECT_ROUND_PAUSE
+    for _ in range(rounds):
+        expected.append(pause)
+        pause = min(pause * 2, RECONNECT_PAUSE_MAX)
+    assert pauses == expected
+    assert pauses[-1] == RECONNECT_PAUSE_MAX
+
+
+async def test_advertisement_after_long_silence_resets_the_pause() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    clock = _Clock()
+
+    def come_back_in_third_pause(count: int) -> None:
         if count == 3:
+            clock.now += RECONNECT_ADVERT_SILENCE + RECONNECT_WAKE_MIN_GAP
             _advertise(dev)
 
-    pauses, ensure, wait = _run_failing_rounds(dev, 4, advertise_in_third_pause)
-    with ensure, wait:
+    pauses, ensure, wait = _run_failing_rounds(dev, 4, come_back_in_third_pause)
+    with patch.object(dev, "_now", side_effect=clock), ensure, wait:
+        _advertise(dev)  # seen once at setup, then silent (lamp switched off)
         await dev._reconnect()
 
     base = RECONNECT_ROUND_PAUSE
     assert pauses == [base, base * 2, base * 4, base]
 
 
-async def test_advertisement_ends_a_running_pause_early() -> None:
+async def test_advertisement_after_long_silence_ends_a_running_pause() -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
-    pause = asyncio.ensure_future(dev._wait_reconnect_pause(3600))
-    await asyncio.sleep(0)
-    assert not pause.done()
+    clock = _Clock()
+    with patch.object(dev, "_now", side_effect=clock):
+        _advertise(dev)
+        pause = asyncio.ensure_future(dev._wait_reconnect_pause(3600))
+        await asyncio.sleep(0)
+        clock.now += RECONNECT_ADVERT_SILENCE + RECONNECT_WAKE_MIN_GAP
+        _advertise(dev)
 
-    _advertise(dev)
+        await asyncio.wait_for(pause, 1)
 
-    await asyncio.wait_for(pause, 1)
+
+async def test_second_wake_inside_the_minimum_gap_is_ignored() -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    clock = _Clock()
+    with patch.object(dev, "_now", side_effect=clock):
+        _advertise(dev)  # first sighting: counts as a wake
+        dev._reconnect_pause = RECONNECT_PAUSE_MAX
+        pause = asyncio.ensure_future(dev._wait_reconnect_pause(3600))
+        await asyncio.sleep(0)
+
+        # Silent long enough to count as back, but too soon after the last wake.
+        clock.now += RECONNECT_ADVERT_SILENCE + 1
+        assert clock.now < RECONNECT_WAKE_MIN_GAP
+        _advertise(dev)
+        await asyncio.sleep(0)
+        assert not pause.done()
+        assert dev._reconnect_pause == RECONNECT_PAUSE_MAX
+
+        # After another silence and outside the gap, the wake is honoured.
+        clock.now += max(RECONNECT_ADVERT_SILENCE, RECONNECT_WAKE_MIN_GAP) + 1
+        _advertise(dev)
+        await asyncio.wait_for(pause, 1)
+        assert dev._reconnect_pause == RECONNECT_ROUND_PAUSE
 
 
 async def test_successful_connection_resets_the_reconnect_pause() -> None:
@@ -259,6 +346,51 @@ async def test_no_new_round_when_stopped_during_pause() -> None:
     assert ensure.await_count == 1
 
 
+async def test_round_without_error_but_not_connected_keeps_looping() -> None:
+    """A link that drops right after pairing must not end the loop."""
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    rounds = 0
+    pauses: list[float] = []
+
+    async def ensure(**_kwargs: Any) -> None:
+        nonlocal rounds
+        rounds += 1
+        # Round 1 returns without an error, but the link is already gone.
+        if rounds == 2:
+            _make_ready(dev)
+
+    async def record_pause(delay: float) -> None:
+        pauses.append(delay)
+
+    with (
+        patch.object(dev, "_ensure_connected", side_effect=ensure),
+        patch.object(dev, "_wait_reconnect_pause", side_effect=record_pause),
+    ):
+        await dev._reconnect()
+
+    assert rounds == 2
+    assert pauses == [RECONNECT_ROUND_PAUSE]
+
+
+async def test_stop_during_round_ends_loop_without_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+
+    async def stop(**_kwargs: Any) -> None:
+        dev._expected_disconnect = True
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch.object(dev, "_ensure_connected", side_effect=stop),
+        patch.object(dev, "_wait_reconnect_pause") as wait,
+    ):
+        await dev._reconnect()
+
+    wait.assert_not_called()
+    assert "Reconnect failed" not in caplog.text
+
+
 # --- Finding 2: setup starts the loop with a pause, not a second round ------
 
 
@@ -271,6 +403,7 @@ async def test_schedule_reconnect_with_delay_pauses_before_first_round() -> None
 
     async def ensure(**_kwargs: Any) -> None:
         order.append("round")
+        _make_ready(dev)
 
     with (
         patch.object(dev, "_wait_reconnect_pause", side_effect=pause),

@@ -32,12 +32,18 @@ DISCONNECT_TIMEOUT = 10.0
 # connect attempts. Every attempt holds the connect lock shared by all Tuya BLE
 # devices, so a long round of an unreachable device blocks the others. After a
 # failed round the loop pauses RECONNECT_ROUND_PAUSE seconds, doubling after
-# every further failed round up to RECONNECT_PAUSE_MAX. An advertisement from
-# the device or a successful connection resets the pause to its base value.
+# every further failed round up to RECONNECT_PAUSE_MAX. A successful connection
+# resets the pause to its base value. An advertisement resets it and ends a
+# running pause only when the device was silent for RECONNECT_ADVERT_SILENCE
+# seconds before it, and at most once per RECONNECT_WAKE_MIN_GAP seconds: a weak
+# device relayed by several proxies advertises all the time and must not keep
+# the rounds running back to back.
 # A command or update started by the user still makes its full 100 attempts.
 RECONNECT_ROUND_ATTEMPTS = 2
 RECONNECT_ROUND_PAUSE = 60.0
 RECONNECT_PAUSE_MAX = 1800.0
+RECONNECT_ADVERT_SILENCE = 180.0
+RECONNECT_WAKE_MIN_GAP = 600.0
 
 # The pairing request is a fixed-size frame holding uuid + local_key + device_id,
 # zero-padded to the end. The field widths below are the protocol's own limits and

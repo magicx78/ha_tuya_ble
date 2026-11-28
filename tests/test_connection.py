@@ -13,6 +13,7 @@ from bleak.exc import BleakDBusError, BleakError
 from bleak_retry_connector import BleakNotFoundError
 import pytest
 
+from custom_components.tuya_ble.tuya_ble.base import TuyaBLEDevice
 from custom_components.tuya_ble.tuya_ble.const import (
     CHARACTERISTIC_NOTIFY,
     TuyaBLECode,
@@ -350,6 +351,19 @@ async def test_reconnect_success() -> None:
     await dev._reconnect()
 
 
+def _connect_on_second_round(dev: TuyaBLEDevice, first: Exception) -> AsyncMock:
+    """Return an _ensure_connected stub: fail once, then leave dev connected."""
+
+    async def ensure(**_kwargs: object) -> None:
+        if stub.await_count == 1:
+            raise first
+        dev._client = FakeBleakClient(is_connected=True)  # type: ignore[assignment]
+        dev._is_paired = True
+
+    stub = AsyncMock(side_effect=ensure)
+    return stub
+
+
 async def test_reconnect_with_bleak_error() -> None:
     """Back off and retry on BLEAK_EXCEPTIONS, inside the same task."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
@@ -357,7 +371,7 @@ async def test_reconnect_with_bleak_error() -> None:
         patch.object(
             dev,
             "_ensure_connected",
-            side_effect=[BleakError("test"), None],
+            _connect_on_second_round(dev, BleakError("test")),
         ) as ensure,
         patch.object(dev, "_wait_reconnect_pause"),
         patch("asyncio.create_task", side_effect=_close_task) as mock_task,
@@ -1028,7 +1042,9 @@ async def test_reconnect_retries_after_tuya_error() -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     with (
         patch.object(
-            dev, "_ensure_connected", side_effect=[TuyaBLEDeviceError(0), None]
+            dev,
+            "_ensure_connected",
+            _connect_on_second_round(dev, TuyaBLEDeviceError(0)),
         ) as ensure,
         patch.object(dev, "_wait_reconnect_pause"),
     ):

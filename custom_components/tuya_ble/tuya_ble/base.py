@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+import time
 from typing import Any
 
 from bleak.backends.device import BLEDevice
@@ -25,9 +26,11 @@ from .const import (
     DISCONNECT_TIMEOUT,
     MANUFACTURER_DATA_ID,
     PAIRING_REQUEST_LENGTH,
+    RECONNECT_ADVERT_SILENCE,
     RECONNECT_PAUSE_MAX,
     RECONNECT_ROUND_ATTEMPTS,
     RECONNECT_ROUND_PAUSE,
+    RECONNECT_WAKE_MIN_GAP,
     SERVICE_UUID,
     DPType,
     TuyaBLECode,
@@ -181,6 +184,8 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         self._reconnect_task: asyncio.Task[None] | None = None
         self._reconnect_pause = RECONNECT_ROUND_PAUSE
         self._reconnect_wake: asyncio.Event | None = None
+        self._last_advertisement: float | None = None
+        self._last_advertisement_wake: float | None = None
         self._resend_task: asyncio.Task[None] | None = None
         self._send_response_tasks: set[asyncio.Task[None]] = set()
 
@@ -189,12 +194,39 @@ class TuyaBLEDevice(TuyaBLEProtocol):
     ) -> None:
         """Update the underlying BLE device and advertisement data after a new scan.
 
-        The device is in range again, so the background reconnect loop starts
-        over with its shortest pause and ends a pause that is running now.
+        An advertisement after a silence means the device came back, so the
+        background reconnect loop starts over with its shortest pause and ends
+        a running one. See `_advertisement_means_back` for the guards.
         """
         self._ble_device = ble_device
         self._advertisement_data = advertisement_data
-        self._reset_reconnect_backoff()
+        if self._advertisement_means_back():
+            self._reset_reconnect_backoff()
+
+    def _advertisement_means_back(self) -> bool:
+        """Record an advertisement; return True if it should wake the loop.
+
+        Only an advertisement after RECONNECT_ADVERT_SILENCE seconds of silence
+        counts, and at most one per RECONNECT_WAKE_MIN_GAP seconds, so a steady
+        stream from a weak device seen by several proxies resets nothing.
+        """
+        now = self._now()
+        last, self._last_advertisement = self._last_advertisement, now
+        if last is not None and now - last < RECONNECT_ADVERT_SILENCE:
+            return False
+        last_wake = self._last_advertisement_wake
+        if last_wake is not None and now - last_wake < RECONNECT_WAKE_MIN_GAP:
+            return False
+        self._last_advertisement_wake = now
+        return True
+
+    @staticmethod
+    def _now() -> float:
+        """Return the event loop's monotonic time (time.monotonic outside a loop)."""
+        try:
+            return asyncio.get_running_loop().time()
+        except RuntimeError:
+            return time.monotonic()
 
     def set_ble_device_callback(
         self, callback: Callable[[], BLEDevice | None] | None
@@ -608,7 +640,9 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         if self._expected_disconnect:
             return
         if self._connect_lock.locked():
-            _LOGGER.warning(
+            # Expected whenever a command and a background round meet; it only
+            # means this caller waits, so it is not worth a warning.
+            _LOGGER.debug(
                 "%s: Connection already in progress,"
                 " waiting for it to complete; RSSI: %s",
                 self.address,
@@ -808,7 +842,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
 
         Each round makes RECONNECT_ROUND_ATTEMPTS connect attempts. After a
         failed round the loop pauses, starting at RECONNECT_ROUND_PAUSE and
-        doubling up to RECONNECT_PAUSE_MAX; an advertisement from the device
+        doubling up to RECONNECT_PAUSE_MAX; an advertisement after a silence
         resets the pause and ends it early. ``delay`` pauses before the first
         round. The loop stays inside this one task and never reschedules.
         """
@@ -818,7 +852,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
                 await self._wait_reconnect_pause(pause)
                 if self._expected_disconnect:
                     return
-            if await self._reconnect_round():
+            if await self._reconnect_round() or self._expected_disconnect:
                 return
             pause = self._reconnect_pause
             self._reconnect_pause = min(pause * 2, RECONNECT_PAUSE_MAX)
@@ -827,7 +861,11 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             )
 
     async def _reconnect_round(self) -> bool:
-        """Run one background connect round. Returns True unless it failed."""
+        """Run one background connect round. Returns True if the device is ready.
+
+        No exception is not enough: the link can drop between the pairing
+        reply and this task resuming, and then the loop must go on.
+        """
         _LOGGER.debug("%s: Reconnect, ensuring connection", self.address)
         async with self._seq_num_lock:
             self._current_seq_num = 1
@@ -841,7 +879,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             _LOGGER.debug("%s: Reconnect round failed", self.address, exc_info=True)
             return False
         _LOGGER.debug("%s: Reconnect, connection ensured", self.address)
-        return True
+        return self._is_ready()
 
     async def _wait_reconnect_pause(self, delay: float) -> None:
         """Wait up to ``delay`` seconds; `_reset_reconnect_backoff` ends it early."""
