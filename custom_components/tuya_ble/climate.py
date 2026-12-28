@@ -26,6 +26,13 @@ from .device_registry import EntityDescriptor, get_registry
 from .devices import TuyaBLECoordinator, TuyaBLEData, TuyaBLEEntity, TuyaBLEProductInfo
 from .tuya_ble import TuyaBLEDataPoint, TuyaBLEDataPointType, TuyaBLEDevice
 
+# Home Assistant 2026.11 renamed these properties and drops the old names in
+# 2027.11; the minimum supported version, 2026.10, only knows the old ones.
+_PREFIX = "native_" if hasattr(ClimateEntity, "native_temperature_unit") else ""
+TEMPERATURE_UNIT = f"{_PREFIX}temperature_unit"
+CURRENT_TEMPERATURE = f"{_PREFIX}current_temperature"
+TARGET_TEMPERATURE = f"{_PREFIX}target_temperature"
+
 
 @dataclass
 class TuyaBLEClimateMapping:
@@ -184,7 +191,7 @@ class TuyaBLEClimate(TuyaBLEEntity, ClimateEntity):
             climate_mapping.target_temperature_dp_id != 0
             or climate_mapping.current_temperature_dp_id != 0
         ):
-            self._attr_temperature_unit = climate_mapping.temperature_unit
+            setattr(self, f"_attr_{TEMPERATURE_UNIT}", climate_mapping.temperature_unit)
 
         if climate_mapping.target_temperature_dp_id != 0:
             self._attr_supported_features |= ClimateEntityFeature.TARGET_TEMPERATURE
@@ -219,12 +226,12 @@ class TuyaBLEClimate(TuyaBLEEntity, ClimateEntity):
         """Update temperature and humidity attributes from the device."""
         for attr, dp_id, coefficient in (
             (
-                "_attr_current_temperature",
+                f"_attr_{CURRENT_TEMPERATURE}",
                 self._mapping.current_temperature_dp_id,
                 self._mapping.current_temperature_coefficient,
             ),
             (
-                "_attr_target_temperature",
+                f"_attr_{TARGET_TEMPERATURE}",
                 self._mapping.target_temperature_dp_id,
                 self._mapping.target_temperature_coefficient,
             ),
@@ -249,14 +256,12 @@ class TuyaBLEClimate(TuyaBLEEntity, ClimateEntity):
         self._read_hvac_mode()
         self._read_preset_mode()
 
+        current: float | None = getattr(self, CURRENT_TEMPERATURE)
+        target: float | None = getattr(self, TARGET_TEMPERATURE)
         if (
             self._attr_preset_mode == PRESET_AWAY
             or self._attr_hvac_mode == HVACMode.OFF
-            or (
-                self._attr_target_temperature is not None
-                and self._attr_current_temperature is not None
-                and self._attr_target_temperature <= self._attr_current_temperature
-            )
+            or (target is not None and current is not None and target <= current)
         ):
             self._attr_hvac_action = HVACAction.IDLE
         else:
@@ -304,7 +309,7 @@ class TuyaBLEClimate(TuyaBLEEntity, ClimateEntity):
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature."""
         if self._mapping.target_temperature_dp_id != 0:
-            int_value = int(
+            int_value = round(
                 kwargs["temperature"] * self._mapping.target_temperature_coefficient
             )
             datapoint = self.device.datapoints.get_or_create(
@@ -317,7 +322,7 @@ class TuyaBLEClimate(TuyaBLEEntity, ClimateEntity):
     async def async_set_humidity(self, humidity: int) -> None:
         """Set new target humidity."""
         if self._mapping.target_humidity_dp_id != 0:
-            int_value = int(humidity * self._mapping.target_humidity_coefficient)
+            int_value = round(humidity * self._mapping.target_humidity_coefficient)
             datapoint = self.device.datapoints.get_or_create(
                 self._mapping.target_humidity_dp_id,
                 TuyaBLEDataPointType.DT_VALUE,

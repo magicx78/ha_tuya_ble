@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from typing import Any
 
@@ -16,9 +16,10 @@ _LOGGER = logging.getLogger(__name__)
 class TuyaBLEDeviceCredentials:
     """Credentials needed to connect to a Tuya BLE device."""
 
-    uuid: str
-    local_key: str
-    device_id: str
+    # Kept out of the generated repr, so a logged object never leaks them.
+    uuid: str = field(repr=False)
+    local_key: str = field(repr=False)
+    device_id: str = field(repr=False)
     category: str
     product_id: str
     device_name: str | None

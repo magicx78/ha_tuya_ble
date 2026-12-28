@@ -67,6 +67,9 @@ class TuyaBLECoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _async_handle_connect(self) -> None:
         if self._unsub_disconnect is not None:
             self._unsub_disconnect()
+            # Without this the next drop finds a "pending" timer that was already
+            # cancelled and never marks the entities unavailable.
+            self._unsub_disconnect = None
         if self._disconnected:
             self._disconnected = False
             _LOGGER.debug("%s: Connected", self.device.address)

@@ -207,10 +207,15 @@ class TuyaBLEProtocolParseMixin(TuyaBLEProtocolSendMixin):
             raise TuyaBLEDataLengthError()
         return data[0]
 
+    @staticmethod
+    def _utc_offset(local_time: time.struct_time) -> int:
+        """Return the UTC offset in hundredths of an hour, including DST."""
+        return int(local_time.tm_gmtoff / 36)
+
     def _handle_time1_request(self, seq_num: int) -> None:
         """Handle FUN_RECEIVE_TIME1_REQ: respond with millisecond timestamp."""
         timestamp = int(time.time_ns() / 1000000)
-        timezone = -int(time.timezone / 36)
+        timezone = self._utc_offset(time.localtime())
         data = str(timestamp).encode() + pack(">h", timezone)
         self._track_send_response_task(
             asyncio.create_task(
@@ -221,7 +226,7 @@ class TuyaBLEProtocolParseMixin(TuyaBLEProtocolSendMixin):
     def _handle_time2_request(self, seq_num: int) -> None:
         """Handle FUN_RECEIVE_TIME2_REQ: respond with structured time fields."""
         time_str: time.struct_time = time.localtime()
-        timezone = -int(time.timezone / 36)
+        timezone = self._utc_offset(time_str)
         data = pack(
             ">BBBBBBBh",
             time_str.tm_year % 100,
@@ -296,7 +301,8 @@ class TuyaBLEProtocolParseMixin(TuyaBLEProtocolSendMixin):
         if response_to == 0:
             return
         future = self._input_expected_responses.pop(response_to, None)
-        if future is None:
+        if future is None or future.done():
+            # A response can arrive just after its waiter timed out.
             return
         _LOGGER.debug(
             "%s: Received expected response to #%s, result: %s",

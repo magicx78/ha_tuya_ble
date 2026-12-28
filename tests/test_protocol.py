@@ -8,13 +8,14 @@ from collections.abc import Callable, Coroutine
 import logging
 import struct
 from struct import pack
+import time
 from typing import Any
 from unittest.mock import patch
 
 from bleak.exc import BleakError
 import pytest
 
-from custom_components.tuya_ble.tuya_ble import TuyaBLEDataPoint
+from custom_components.tuya_ble.tuya_ble import TuyaBLEDataPoint, TuyaBLEDevice
 from custom_components.tuya_ble.tuya_ble.const import (
     INPUT_REASSEMBLY_TIMEOUT,
     MAX_INPUT_LENGTH,
@@ -914,7 +915,7 @@ async def test_bleak_exceptions_excludes_attribute_error() -> None:
 
 
 async def test_attribute_error_is_not_swallowed_by_connect() -> None:
-    """A real bug in a connect step must surface instead of retrying 100 times."""
+    """A real bug in a connect step must surface instead of being retried."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     dev._client = FakeBleakClient(is_connected=True)  # type: ignore[assignment]
     dev._is_paired = True
@@ -944,3 +945,21 @@ def test_lost_reassembly_buffer_is_reported(
 
     assert "Buffer not initialized" in caplog.text
     assert h.device._input_buffer is None
+
+
+async def test_late_response_to_a_settled_request_is_ignored() -> None:
+    """A response arriving just after its waiter timed out must not raise."""
+    h = ProtocolHarness()
+    future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    future.cancel()
+    h.device._input_expected_responses[7] = future
+    h.device._resolve_expected_response(7, 0)
+    assert not h.device._input_expected_responses
+
+
+def test_device_time_offset_includes_dst() -> None:
+    """The offset sent to the device follows daylight saving time."""
+    summer = time.strptime("2026-07-01 +0200", "%Y-%m-%d %z")
+    winter = time.strptime("2026-01-01 +0100", "%Y-%m-%d %z")
+    assert TuyaBLEDevice._utc_offset(summer) == 200
+    assert TuyaBLEDevice._utc_offset(winter) == 100

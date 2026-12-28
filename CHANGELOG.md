@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog],
 and this project adheres to [Semantic Versioning].
 
+## [2.6.1-mx.3] - 2026-12-28
+
+Fork release of [magicx78/ha_tuya_ble](https://github.com/magicx78/ha_tuya_ble): 2.6.1-mx.2 plus the audit fixes below. Same `tuya_ble` domain, so existing config entries are kept. Checked against Home Assistant 2026.12.
+
+### Fixed
+
+- **Log flood and blocked proxies while a device is out of reach**: a command or update made 100 connect attempts, each logging a full traceback. It now makes 3 and hands over to the background loop. No attempt is made while no connectable adapter or proxy sees the device. Each outage is reported with one warning, and its end with one info message.
+- **Device locked after a failed write**: the link was forgotten but left open. Tuya BLE devices accept a single connection, so nothing could reach the device any more. The link is now closed.
+- **Failed packets were replayed on the next connection**, although they were encrypted for the previous one. The write now fails, its local value is reverted and the device reconnects.
+- **Entities stayed available after a lost connection** once an earlier short drop had healed within the grace period.
+- **Overlapping writes could keep a value the device never accepted**: writes are now serialized per device and also reverted when cancelled (backport of upstream `9e67d1e`). A failed first write to a data point leaves it unknown instead of at the wanted value.
+- **Lights**: changing only the brightness in colour mode had no effect; choosing a colour while the brightness was unknown sent brightness 0; colour temperatures below about 2700 K were sent as negative values. The offered range now matches the device scale.
+- **Climate**: target temperature and humidity are rounded instead of cut off.
+- **Device time ignored daylight saving time**, so device clocks ran an hour behind in summer.
+- A response that arrives just after its timeout no longer raises an error.
+- Unloading cancels a connect attempt in progress instead of waiting for it.
+- The representation of device credentials, as used in log messages, no longer contains the UUID, local key and device ID.
+
+### Changed
+
+- Climate entities use the `native_` temperature properties on Home Assistant 2026.11 and newer. The old names are deprecated and stop working in 2027.11; 2026.10 stays supported.
+- The options flow no longer uses `OptionsFlowWithConfigEntry`, which Home Assistant is phasing out.
+- The tests run on Home Assistant 2026.12.3 with `pytest-homeassistant`.
+
+### Known limitations
+
+- Advertisement content that changes now and then can still keep the pause short (at most one extra round every 10 min).
+- A device that only passive scanners receive cannot be controlled. It needs a connectable Bluetooth adapter or proxy in range.
+
 ## [2.6.1-mx.2] - 2026-11-28
 
 Fork release of [magicx78/ha_tuya_ble](https://github.com/magicx78/ha_tuya_ble): 2.6.1-mx.1 plus the reconnect fixes below. Same `tuya_ble` domain, so existing config entries are kept.

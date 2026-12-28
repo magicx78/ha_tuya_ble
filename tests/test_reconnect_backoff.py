@@ -5,6 +5,7 @@ proxy that could not reach it. These tests pin the protocol-layer pieces that
 keep a failing path from being hammered and stop dead links from stalling.
 """
 
+# pylint: disable=protected-access,missing-function-docstring,missing-class-docstring
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +20,7 @@ from bleak_retry_connector import BleakNotFoundError
 import pytest
 
 from custom_components.tuya_ble.tuya_ble.const import (
+    CONNECT_ATTEMPTS,
     RECONNECT_ADVERT_SILENCE,
     RECONNECT_PAUSE_MAX,
     RECONNECT_ROUND_ATTEMPTS,
@@ -145,7 +147,7 @@ async def test_background_round_makes_only_a_few_attempts() -> None:
     assert tries.await_count == RECONNECT_ROUND_ATTEMPTS
 
 
-async def test_user_update_still_makes_the_full_hundred_attempts() -> None:
+async def test_user_update_makes_a_few_attempts_then_hands_over() -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     with (
         patch.object(dev, "_try_connect_and_configure", return_value=False) as tries,
@@ -153,7 +155,9 @@ async def test_user_update_still_makes_the_full_hundred_attempts() -> None:
     ):
         await dev.update()
 
-    assert tries.await_count == 100
+    assert tries.await_count == CONNECT_ATTEMPTS
+    assert dev._reconnect_task is not None
+    await dev.stop()
 
 
 def _run_failing_rounds(
@@ -178,8 +182,8 @@ async def test_failed_reconnect_round_pauses_before_next_round() -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     pauses, ensure, wait = _run_failing_rounds(dev, 1)
     with (
-        ensure as ensure_mock,
         wait,
+        ensure as ensure_mock,
         patch.object(dev, "_spawn_background_task") as spawn,
     ):
         await dev._reconnect()
@@ -312,7 +316,7 @@ async def test_successful_connection_resets_the_reconnect_pause() -> None:
     assert dev._reconnect_pause == RECONNECT_ROUND_PAUSE
 
 
-async def test_failed_round_warning_has_no_traceback(
+async def test_failed_rounds_do_not_warn(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     dev = make_device(manager=FakeBLEManager(make_credentials()))
@@ -325,8 +329,8 @@ async def test_failed_round_warning_has_no_traceback(
         for r in caplog.records
         if r.levelno >= logging.WARNING and "Reconnect" in r.getMessage()
     ]
-    assert len(warnings) == 3
-    assert all(r.exc_info is None for r in warnings)
+    # The outage itself is reported once, by _connect_with_retries().
+    assert warnings == []
 
 
 async def test_no_new_round_when_stopped_during_pause() -> None:
@@ -524,7 +528,7 @@ async def test_disconnect_from_stale_client_is_ignored() -> None:
     assert dev._input_expected_responses == {3: future}
     assert dev._client is current
     assert dev._is_paired is True
-    assert fired == []
+    assert not fired
     schedule.assert_not_called()
     future.cancel()
 

@@ -16,6 +16,8 @@ import pytest
 from custom_components.tuya_ble.tuya_ble.base import TuyaBLEDevice
 from custom_components.tuya_ble.tuya_ble.const import (
     CHARACTERISTIC_NOTIFY,
+    CONNECT_ATTEMPTS,
+    RECONNECT_ROUND_PAUSE,
     TuyaBLECode,
 )
 from custom_components.tuya_ble.tuya_ble.exceptions import (
@@ -382,13 +384,86 @@ async def test_reconnect_with_bleak_error() -> None:
 
 
 async def test_raises_after_all_retries_fail() -> None:
-    """Raise BleakNotFoundError after 100 failed attempts."""
+    """A command gives up after a few attempts and hands over to the loop."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     with (
-        patch.object(dev, "_try_connect_and_configure", return_value=False),
+        patch.object(dev, "_try_connect_and_configure", return_value=False) as tries,
+        patch.object(dev, "_schedule_reconnect") as reconnect,
         pytest.raises(BleakNotFoundError),
     ):
         await dev._connect_with_retries()
+    assert tries.await_count == CONNECT_ATTEMPTS
+    reconnect.assert_called_once_with(RECONNECT_ROUND_PAUSE)
+
+
+async def test_no_attempt_without_a_connectable_path(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A device only seen by passive scanners cannot be connected to."""
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    dev.set_ble_device_callback(lambda: None)
+    with (
+        caplog.at_level(logging.WARNING),
+        patch.object(dev, "_try_connect_and_configure", return_value=True) as tries,
+    ):
+        for _ in range(3):
+            with pytest.raises(BleakNotFoundError):
+                await dev._connect_with_retries(background=True)
+    tries.assert_not_called()
+    # One warning per outage, not one per round.
+    assert caplog.text.count("Unable to connect") == 1
+
+
+async def test_end_of_outage_is_logged_once(caplog: pytest.LogCaptureFixture) -> None:
+    """The recovery is announced once and re-arms the outage warning."""
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    dev._client = FakeBleakClient(is_connected=True)  # type: ignore[assignment]
+    dev._is_paired = True
+    dev._report_outage()
+    with caplog.at_level(logging.INFO):
+        dev._log_connection_status()
+        dev._log_connection_status()
+    assert caplog.text.count("Successfully connected") == 1
+    assert dev._outage_reported is False
+
+
+async def test_stop_aborts_the_attempt_but_not_its_caller() -> None:
+    """stop() ends a long connect attempt without cancelling the service call."""
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+    released = AsyncMock()
+    client = FakeBleakClient(is_connected=True)
+
+    async def hang() -> bool:
+        await asyncio.sleep(60)
+        return True
+
+    with (
+        patch.object(dev, "_try_establish_connection", return_value=client),
+        patch.object(dev, "_try_start_notifications", side_effect=hang),
+        patch.object(dev, "_release_failed_client", released),
+    ):
+        caller = asyncio.create_task(dev._ensure_connected())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await dev.stop()
+        await asyncio.wait_for(caller, 1)
+    released.assert_awaited_once_with(client)
+    assert caller.cancelling() == 0
+
+
+async def test_foreign_cancellation_is_not_swallowed() -> None:
+    """Cancelling the caller itself must still cancel it."""
+    dev = make_device(manager=FakeBLEManager(make_credentials()))
+
+    async def hang(_background: bool) -> None:
+        await asyncio.sleep(60)
+
+    with patch.object(dev, "_connect_with_retries", side_effect=hang):
+        caller = asyncio.create_task(dev._ensure_connected())
+        await asyncio.sleep(0)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
 
 
 # --- tuya_ble.py additional coverage ---
@@ -558,72 +633,44 @@ async def test_bleak_error_raises() -> None:
         await h.device._int_send_packet_while_connected([b"\x00"])
 
 
-async def test_bleak_dbus_error_paired_resends() -> None:
-    """BleakDBusError with _is_paired triggers _resend_packets."""
+@pytest.mark.parametrize("is_paired", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [BleakError("test"), BleakDBusError("org.bluez.Error.Failed", ["test"])],
+)
+async def test_failed_send_reconnects_without_resending(
+    error: BleakError, is_paired: bool
+) -> None:
+    """A failed send starts the reconnect loop; the packets are never replayed.
+
+    They are encrypted for the session that just ended.
+    """
     h = ProtocolHarness()
-    h.device._is_paired = True
-    ex = BleakDBusError("org.bluez.Error.Failed", ["test"])
-
-    async def fail(*args: object, **kwargs: object) -> None:
-        raise ex
-
+    h.device._is_paired = is_paired
     with (
-        patch.object(h.device, "_int_send_packets_locked", side_effect=fail),
+        patch.object(h.device, "_int_send_packets_locked", side_effect=error) as send,
+        patch.object(h.device, "_schedule_reconnect") as reconnect,
         patch("asyncio.sleep"),
-        patch("asyncio.create_task", side_effect=_close_task),
         pytest.raises(BleakError),
     ):
         await h.device._send_packets_locked([b"\x00"])
+    reconnect.assert_called_once_with()
+    assert send.await_count == 1
 
 
-async def test_bleak_dbus_error_not_paired_reconnects() -> None:
-    """BleakDBusError without _is_paired triggers _reconnect."""
+async def test_failed_write_closes_the_link() -> None:
+    """The device accepts one connection, so a failed link must be closed."""
     h = ProtocolHarness()
-    h.device._is_paired = False
-    ex = BleakDBusError("org.bluez.Error.Failed", ["test"])
-
-    async def fail(*args: object, **kwargs: object) -> None:
-        raise ex
-
-    with (
-        patch.object(h.device, "_int_send_packets_locked", side_effect=fail),
-        patch("asyncio.sleep"),
-        patch("asyncio.create_task", side_effect=_close_task),
-        pytest.raises(BleakError),
-    ):
-        await h.device._send_packets_locked([b"\x00"])
-
-
-async def test_bleak_error_paired_resends() -> None:
-    """BleakError with _is_paired triggers _resend_packets."""
-    h = ProtocolHarness()
-    h.device._is_paired = True
-
-    async def fail(*args: object, **kwargs: object) -> None:
-        raise BleakError("test")
-
-    with (
-        patch.object(h.device, "_int_send_packets_locked", side_effect=fail),
-        patch("asyncio.create_task", side_effect=_close_task),
-        pytest.raises(BleakError),
-    ):
-        await h.device._send_packets_locked([b"\x00"])
-
-
-async def test_bleak_error_not_paired_reconnects() -> None:
-    """BleakError without _is_paired triggers _reconnect."""
-    h = ProtocolHarness()
-    h.device._is_paired = False
-
-    async def fail(*args: object, **kwargs: object) -> None:
-        raise BleakError("test")
-
-    with (
-        patch.object(h.device, "_int_send_packets_locked", side_effect=fail),
-        patch("asyncio.create_task", side_effect=_close_task),
-        pytest.raises(BleakError),
-    ):
-        await h.device._send_packets_locked([b"\x00"])
+    client = FakeBleakClient(is_connected=True)
+    h.device._client = client  # type: ignore[assignment]
+    h.device._expected_disconnect = True
+    client.write_gatt_char = AsyncMock(  # type: ignore[method-assign]
+        side_effect=OSError("write failed")
+    )
+    with pytest.raises(BleakError):
+        await h.device._int_send_packets_locked([b"\x00"])
+    assert not client.is_connected
+    assert h.device._client is None
 
 
 async def test_client_none_raises_bleak_error() -> None:
@@ -651,22 +698,6 @@ async def test_write_exception_clears_client() -> None:
     ):
         await h.device._int_send_packets_locked([b"\x00"])
     mock_disc.assert_called_once_with(client)
-
-
-async def test_resend_packets_returns_early_when_expected_disconnect() -> None:
-    """Return early when expected_disconnect is True."""
-    h = ProtocolHarness()
-    h.device._expected_disconnect = True
-    await h.device._resend_packets([b"\x00"])
-
-
-async def test_resend_packets_sends() -> None:
-    """Normal _resend_packets call reaches _int_send_packet_while_connected."""
-    h = ProtocolHarness()
-    h.device._client = h.client  # type: ignore[assignment]
-    with patch.object(h.device, "_int_send_packet_while_connected") as mock_send:
-        await h.device._resend_packets([b"\x00"])
-        mock_send.assert_called_once_with([b"\x00"])
 
 
 async def test_stale_response_resets() -> None:
@@ -837,17 +868,6 @@ async def test_client_becomes_none_during_send() -> None:
 # --- protocol_mixin.py additional coverage ---
 
 
-async def test_resend_packets_expected_disconnect_during_ensure() -> None:
-    """Return early when expected_disconnect becomes True during ensure."""
-    h = ProtocolHarness()
-
-    async def set_disconnect() -> None:
-        h.device._expected_disconnect = True
-
-    with patch.object(h.device, "_ensure_connected", side_effect=set_disconnect):
-        await h.device._resend_packets([b"\x00"])
-
-
 def test_string_datapoint() -> None:
     """DT_STRING datapoint is parsed correctly."""
     h = ProtocolHarness()
@@ -975,20 +995,6 @@ async def test_schedule_reconnect_skipped_when_stopping() -> None:
     assert dev._reconnect_task is None
 
 
-async def test_schedule_resend_does_not_multiply() -> None:
-    """Only one resend task may be outstanding at a time."""
-    dev = make_device(manager=FakeBLEManager(make_credentials()))
-    dev._schedule_resend([b"\x00"])
-    first = dev._resend_task
-    assert first is not None
-    dev._schedule_resend([b"\x00"])
-    assert dev._resend_task is first
-
-    dev._expected_disconnect = True
-    await dev.stop()
-    assert first.cancelled()
-
-
 async def test_stop_does_not_wait_for_connect_loop() -> None:
     """stop() must not block behind an in-flight connect attempt."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
@@ -1021,7 +1027,7 @@ async def test_stop_does_not_wait_for_connect_loop() -> None:
 
 
 async def test_connect_with_retries_aborts_on_expected_disconnect() -> None:
-    """The 100-attempt loop must bail out as soon as a stop is requested."""
+    """The attempt loop must bail out as soon as a stop is requested."""
     dev = make_device(manager=FakeBLEManager(make_credentials()))
     attempts = 0
 
@@ -1092,14 +1098,14 @@ async def test_connect_with_retries_aborts_after_last_attempt() -> None:
     async def attempt() -> bool:
         nonlocal attempts
         attempts += 1
-        if attempts == 100:
+        if attempts == CONNECT_ATTEMPTS:
             dev._expected_disconnect = True
         return False
 
     with patch.object(dev, "_try_connect_and_configure", side_effect=attempt):
         await dev._connect_with_retries()
 
-    assert attempts == 100
+    assert attempts == CONNECT_ATTEMPTS
 
 
 async def test_cancel_pending_responses_skips_settled_future() -> None:

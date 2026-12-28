@@ -3,6 +3,8 @@
 # pylint: disable=protected-access
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from homeassistant.components.climate import ClimateEntityDescription
 from homeassistant.components.climate.const import (
     PRESET_AWAY,
@@ -12,6 +14,7 @@ from homeassistant.components.climate.const import (
 )
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
+import pytest
 
 from custom_components.tuya_ble import climate
 from custom_components.tuya_ble.climate import TuyaBLEClimate
@@ -86,8 +89,8 @@ async def test_handle_update_switch(hass: HomeAssistant) -> None:
     coordinator.async_set_updated_data({})
     await hass.async_block_till_done()
     assert entity.hvac_mode == HVACMode.HEAT
-    assert entity.current_temperature == 21.0
-    assert entity.target_temperature == 20.0
+    assert getattr(entity, climate.CURRENT_TEMPERATURE) == 21.0
+    assert getattr(entity, climate.TARGET_TEMPERATURE) == 20.0
     assert entity.hvac_action == HVACAction.IDLE
 
 
@@ -146,7 +149,7 @@ async def test_temperature_unit_set_from_current_temperature_only(
         temperature_unit=UnitOfTemperature.FAHRENHEIT,
     )
     entity = climate.TuyaBLEClimate(hass, coordinator, device, product, mapping)
-    assert entity.temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert getattr(entity, climate.TEMPERATURE_UNIT) == UnitOfTemperature.FAHRENHEIT
 
 
 async def test_handle_update_mode_based(hass: HomeAssistant) -> None:
@@ -180,6 +183,34 @@ async def test_set_temperature(hass: HomeAssistant) -> None:
     dp = device.datapoints[103]
     assert dp is not None
     assert dp.value == 220
+
+
+async def test_temperatures_use_no_deprecated_names(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Unit and temperatures reach Home Assistant without deprecation reports."""
+    device, coordinator, product = build_context(hass)
+    entity = _make_switch_entity(hass, device, coordinator, product)
+    add_dp(device, 102, TuyaBLEDataPointType.DT_VALUE, 210)
+    add_dp(device, 103, TuyaBLEDataPointType.DT_VALUE, 200)
+    with patch.object(entity, "async_write_ha_state"):
+        entity._handle_coordinator_update()
+    assert getattr(entity, climate.TEMPERATURE_UNIT) == UnitOfTemperature.CELSIUS
+    assert getattr(entity, climate.CURRENT_TEMPERATURE) == 21.0
+    assert getattr(entity, climate.TARGET_TEMPERATURE) == 20.0
+    assert "deprecated" not in caplog.text
+
+
+async def test_set_temperature_rounds(hass: HomeAssistant) -> None:
+    """Floating point noise must not lower the target by one step."""
+    device, coordinator, product = build_context(hass)
+    entity = _make_switch_entity(hass, device, coordinator, product)
+    entity._mapping.target_temperature_coefficient = 100.0
+    await entity.async_set_temperature(temperature=20.15)
+    await hass.async_block_till_done()
+    dp = device.datapoints[103]
+    assert dp is not None
+    assert dp.value == 2015
 
 
 async def test_set_humidity(hass: HomeAssistant) -> None:
@@ -285,7 +316,7 @@ async def test_init_no_temperature(hass: HomeAssistant) -> None:
     )
     entity = climate.TuyaBLEClimate(hass, coordinator, device, product, mapping)
     entity.hass = hass
-    assert entity.target_temperature is None
+    assert getattr(entity, climate.TARGET_TEMPERATURE) is None
 
 
 async def test_init_no_humidity(hass: HomeAssistant) -> None:

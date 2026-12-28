@@ -67,7 +67,6 @@ class TuyaBLEProtocolSendMixin:
     _datapoints: TuyaBLEDataPoints
     _callbacks: list[Callable[[list[TuyaBLEDataPoint]], None]]
     _reconnect_task: asyncio.Task[None] | None
-    _resend_task: asyncio.Task[None] | None
     _send_response_tasks: set[asyncio.Task[None]]
 
     @property
@@ -88,6 +87,9 @@ class TuyaBLEProtocolSendMixin:
 
     def _disconnected(self, client: Any) -> None:
         """Handle disconnection."""
+
+    async def _release_failed_client(self, client: Any) -> None:
+        """Close a link that will not be used again."""
 
     def _fire_callbacks(self, datapoints: list[TuyaBLEDataPoint]) -> None:
         """Notify registered callbacks of data point updates, isolating each."""
@@ -117,7 +119,9 @@ class TuyaBLEProtocolSendMixin:
         reject it. The values are therefore applied inside
         `TuyaBLEDataPoints.apply_with_rollback`, which snapshots them first and
         restores them if anything in the update fails, so an entity never keeps
-        reporting a value the device did not accept.
+        reporting a value the device did not accept. That helper also holds the
+        per-device write lock, so this batch cannot interleave with another
+        write and snapshot its unconfirmed values.
         """
         if self._protocol_version != 3:
             raise TuyaBLEDeviceError(0)
@@ -137,7 +141,7 @@ class TuyaBLEProtocolSendMixin:
         if not updates:
             return
 
-        with self._datapoints.apply_with_rollback(updates):
+        async with self._datapoints.apply_with_rollback(updates):
             await self.send_datapoints([dp.dp_id for dp, _ in updates])
 
     async def _send_datapoints_v3(self, datapoint_ids: list[int]) -> None:
@@ -375,15 +379,6 @@ class TuyaBLEProtocolSendMixin:
             self._reconnect(delay), "reconnect task"
         )
 
-    def _schedule_resend(self, packets: list[bytes]) -> None:
-        """Ensure exactly one resend task is pending for these packets."""
-        pending = self._resend_task
-        if pending is not None and not pending.done():
-            return
-        self._resend_task = self._spawn_background_task(
-            self._resend_packets(packets), "resend task"
-        )
-
     def _track_send_response_task(self, task: asyncio.Task[None]) -> None:
         """Track a send-response task so outstanding tasks can be cancelled."""
         self._send_response_tasks.add(task)
@@ -466,29 +461,15 @@ class TuyaBLEProtocolSendMixin:
             try:
                 await self._send_packets_locked(packets)
             except BleakNotFoundError:
-                _LOGGER.exception(
+                _LOGGER.warning(
                     "%s: device not found, no longer in range, or poor RSSI: %s",
                     self.address,
                     self.rssi,
-                    exc_info=True,
                 )
                 raise
-            except BLEAK_EXCEPTIONS:
-                _LOGGER.exception(
-                    "%s: communication failed",
-                    self.address,
-                    exc_info=True,
-                )
+            except BLEAK_EXCEPTIONS as err:
+                _LOGGER.warning("%s: communication failed: %s", self.address, err)
                 raise
-
-    async def _resend_packets(self, packets: list[bytes]) -> None:
-        """Re-send packets after a transient disconnection."""
-        if self._expected_disconnect:
-            return
-        await self._ensure_connected()
-        if self._expected_disconnect:  # noqa: S2583
-            return
-        await self._int_send_packet_while_connected(packets)
 
     async def _send_packets_locked(self, packets: list[bytes]) -> None:
         """Send command to device and read response."""
@@ -504,10 +485,7 @@ class TuyaBLEProtocolSendMixin:
                 BLEAK_BACKOFF_TIME,
                 ex,
             )
-            if self._is_paired:
-                self._schedule_resend(packets)
-            else:
-                self._schedule_reconnect()
+            self._schedule_reconnect()
             raise BleakError from ex
         except BleakError as ex:
             # Disconnect so we can reset state and try again
@@ -517,35 +495,30 @@ class TuyaBLEProtocolSendMixin:
                 self.rssi,
                 ex,
             )
-            if self._is_paired:
-                self._schedule_resend(packets)
-            else:
-                self._schedule_reconnect()
+            self._schedule_reconnect()
             raise
 
     async def _int_send_packets_locked(self, packets: list[bytes]) -> None:
-        """Write each packet to the GATT characteristic; raise on failure."""
+        """Write each packet to the GATT characteristic; raise on failure.
+
+        A link whose write failed is closed, not just forgotten: the device
+        accepts a single connection, so a leaked one locks everybody out. The
+        packets are never sent again, since they are encrypted for this session.
+        """
         for packet in packets:
-            if self._client:
-                try:
-                    await self._client.write_gatt_char(
-                        CHARACTERISTIC_WRITE,
-                        packet,
-                        False,
-                    )
-                except Exception:
-                    _LOGGER.exception(
-                        "%s: Error during sending packet",
-                        self.address,
-                        exc_info=True,
-                    )
-                    if self._client and self._client.is_connected:
-                        self._disconnected(self._client)
-                    raise BleakError() from None
-            else:
-                _LOGGER.error(
-                    "%s: Client disconnected during sending packet",
-                    self.address,
-                    exc_info=True,
+            client = self._client
+            if client is None:
+                _LOGGER.debug(
+                    "%s: Client disconnected during sending packet", self.address
                 )
-                raise BleakError()
+                raise BleakError("Client disconnected during sending packet")
+            try:
+                await client.write_gatt_char(CHARACTERISTIC_WRITE, packet, False)
+            except Exception as err:
+                _LOGGER.debug(
+                    "%s: Error during sending packet", self.address, exc_info=True
+                )
+                if self._client is client:
+                    self._disconnected(client)
+                await self._release_failed_client(client)
+                raise BleakError(f"Sending packet failed: {err}") from err
