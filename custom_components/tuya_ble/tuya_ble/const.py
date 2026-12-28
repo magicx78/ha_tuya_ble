@@ -38,7 +38,10 @@ DISCONNECT_TIMEOUT = 10.0
 # seconds before it, and at most once per RECONNECT_WAKE_MIN_GAP seconds: a weak
 # device relayed by several proxies advertises all the time and must not keep
 # the rounds running back to back.
-# A command or update started by the user still makes its full 100 attempts.
+# A command or update started by the user makes CONNECT_ATTEMPTS attempts and
+# then hands over to that loop. Each attempt already retries internally and can
+# take well over a minute on an unreachable device.
+CONNECT_ATTEMPTS = 3
 RECONNECT_ROUND_ATTEMPTS = 2
 RECONNECT_ROUND_PAUSE = 60.0
 RECONNECT_PAUSE_MAX = 1800.0

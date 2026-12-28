@@ -23,6 +23,7 @@ from Crypto.Cipher import AES
 
 from .const import (
     CHARACTERISTIC_NOTIFY,
+    CONNECT_ATTEMPTS,
     DISCONNECT_TIMEOUT,
     MANUFACTURER_DATA_ID,
     PAIRING_REQUEST_LENGTH,
@@ -186,7 +187,9 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         self._reconnect_wake: asyncio.Event | None = None
         self._last_advertisement: float | None = None
         self._last_advertisement_wake: float | None = None
-        self._resend_task: asyncio.Task[None] | None = None
+        self._connect_owner: asyncio.Task[Any] | None = None
+        self._connect_aborted = False
+        self._outage_reported = False
         self._send_response_tasks: set[asyncio.Task[None]] = set()
 
     def set_ble_device_and_advertisement_data(
@@ -248,6 +251,15 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             if fresh is not None:
                 return fresh
         return self._ble_device
+
+    def _has_connectable_path(self) -> bool:
+        """Return whether any adapter or proxy can currently connect to the device.
+
+        Without a callback there is no way to tell, so assume there is one.
+        """
+        return (
+            self._ble_device_callback is None or self._ble_device_callback() is not None
+        )
 
     async def initialize(self) -> None:
         """Initialize the device by loading credentials and decoding advertisements."""
@@ -553,6 +565,10 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         # Set before touching any lock, otherwise an in-flight connect holds
         # _connect_lock and stop() blocks behind its whole retry loop.
         self._expected_disconnect = True
+        # The attempt itself can still take minutes, whichever task runs it.
+        owner = self._connect_owner
+        if owner is not None and owner is not asyncio.current_task():
+            self._connect_aborted = owner.cancel()
         for task in self._background_tasks():
             if not task.done():
                 task.cancel()
@@ -567,7 +583,6 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             task
             for task in (
                 self._reconnect_task,
-                self._resend_task,
                 *self._send_response_tasks,
             )
             if task is not None
@@ -635,7 +650,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         """Ensure connection to device is established.
 
         ``background`` marks a round of the reconnect loop: it makes only
-        RECONNECT_ROUND_ATTEMPTS attempts and leaves the error log to the loop.
+        RECONNECT_ROUND_ATTEMPTS attempts and does not start another loop.
         """
         if self._expected_disconnect:
             return
@@ -653,7 +668,17 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         async with self._connect_lock:
             if self._is_ready():
                 return
-            await self._connect_with_retries(background)
+            self._connect_owner = owner = asyncio.current_task()
+            try:
+                await self._connect_with_retries(background)
+            except asyncio.CancelledError:
+                # stop() cancels the attempt, not the service call or update
+                # that happens to run it. A cancellation from elsewhere counts.
+                if not self._connect_aborted or owner is None or owner.uncancel():
+                    raise
+            finally:
+                self._connect_owner = None
+                self._connect_aborted = False
         self._log_connection_status()
 
     def _is_ready(self) -> bool:
@@ -666,17 +691,21 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         if client is None:
             return False
         self._client = client
-        if (
-            await self._try_start_notifications()
-            and await self._try_send_device_info()
-            and await self._try_send_pairing()
-        ):
-            return True
-        await self._release_failed_client(client)
-        return False
+        configured = False
+        try:
+            configured = (
+                await self._try_start_notifications()
+                and await self._try_send_device_info()
+                and await self._try_send_pairing()
+            )
+        finally:
+            # Also on cancellation, which would otherwise leak the link.
+            if not configured:
+                await self._release_failed_client(client)
+        return configured
 
     async def _release_failed_client(self, client: BleakClientWithServiceCache) -> None:
-        """Drop a link whose handshake failed.
+        """Drop a link whose handshake or write failed.
 
         Tuya BLE devices accept a single connection and stop advertising while
         it is held, so a leaked link makes the device unreachable for every
@@ -686,32 +715,46 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             self._client = None
         if not client.is_connected:
             return
-        _LOGGER.debug("%s: Handshake failed, disconnecting", self.address)
+        _LOGGER.debug("%s: Releasing the failed connection", self.address)
         with suppress(*BLE_CONNECTION_EXCEPTIONS):
             await asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT)
 
     async def _connect_with_retries(self, background: bool = False) -> None:
-        """Try connecting up to 100 times, raising on failure.
+        """Make a bounded number of connect attempts, raising on failure.
 
-        A background reconnect round makes only RECONNECT_ROUND_ATTEMPTS
-        attempts and logs its failure at debug level; the loop warns instead.
+        A background reconnect round makes RECONNECT_ROUND_ATTEMPTS attempts. A
+        command or update makes CONNECT_ATTEMPTS and then leaves the device to
+        the reconnect loop. Without a connectable path no attempt can succeed,
+        so none is made and the connect lock stays free for other devices.
         """
-        attempts = RECONNECT_ROUND_ATTEMPTS if background else 100
+        attempts = RECONNECT_ROUND_ATTEMPTS if background else CONNECT_ATTEMPTS
         for _ in range(attempts):
             if self._expected_disconnect:
                 return
+            if not self._has_connectable_path():
+                _LOGGER.debug(
+                    "%s: No connectable adapter or proxy in range", self.address
+                )
+                break
             if await self._try_connect_and_configure():
                 return
         if self._expected_disconnect:
             return
+        self._report_outage()
+        if not background:
+            self._schedule_reconnect(RECONNECT_ROUND_PAUSE)
+        raise BleakNotFoundError()
+
+    def _report_outage(self) -> None:
+        """Warn once per outage; the details of every attempt are logged at debug."""
         _LOGGER.log(
-            logging.DEBUG if background else logging.ERROR,
-            "%s: Connecting, all %s attempts failed; RSSI: %s",
+            logging.DEBUG if self._outage_reported else logging.WARNING,
+            "%s: Unable to connect, retrying in the background; RSSI: %s. "
+            "Check power, range and that a connectable Bluetooth proxy is nearby",
             self.address,
-            attempts,
             self.rssi,
         )
-        raise BleakNotFoundError()
+        self._outage_reported = True
 
     async def _try_establish_connection(
         self,
@@ -729,7 +772,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
                     ble_device_callback=self._current_ble_device,
                 )
         except BleakNotFoundError:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "%s: device not found, not in range, or poor RSSI: %s",
                 self.address,
                 self.rssi,
@@ -737,10 +780,10 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             )
             return None
         except BLEAK_EXCEPTIONS:
-            _LOGGER.warning("%s: communication failed", self.address, exc_info=True)
+            _LOGGER.debug("%s: communication failed", self.address, exc_info=True)
             return None
         except BLE_CONNECTION_EXCEPTIONS:
-            _LOGGER.warning("%s: unexpected error", self.address, exc_info=True)
+            _LOGGER.debug("%s: unexpected error", self.address, exc_info=True)
             return None
 
         if client and client.is_connected:
@@ -831,7 +874,12 @@ class TuyaBLEDevice(TuyaBLEProtocol):
             _LOGGER.error("%s: Not connected", self.address)
             return
         if self._is_paired:
-            _LOGGER.debug("%s: Successfully connected", self.address)
+            _LOGGER.log(
+                logging.INFO if self._outage_reported else logging.DEBUG,
+                "%s: Successfully connected",
+                self.address,
+            )
+            self._outage_reported = False
             self._reset_reconnect_backoff()
             self._fire_connected_callbacks()
         else:
@@ -856,7 +904,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
                 return
             pause = self._reconnect_pause
             self._reconnect_pause = min(pause * 2, RECONNECT_PAUSE_MAX)
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "%s: Reconnect failed, retrying in %.0f s", self.address, pause
             )
 
@@ -874,8 +922,7 @@ class TuyaBLEDevice(TuyaBLEProtocol):
         except BLE_CONNECTION_EXCEPTIONS:
             # Includes TuyaBLEError, e.g. no session key or no device info: the
             # device stays unreachable until those are resolved, so keep retrying
-            # rather than leaving it permanently disconnected. The traceback is
-            # logged at debug level only, so the loop warns once per round.
+            # rather than leaving it permanently disconnected.
             _LOGGER.debug("%s: Reconnect round failed", self.address, exc_info=True)
             return False
         _LOGGER.debug("%s: Reconnect, connection ensured", self.address)

@@ -1,13 +1,9 @@
-aiousbwatcher
-homeassistant==2026.10.2
 mypy
 prek
 pycryptodome
 pylint
-pytest
-pytest-asyncio
 pytest-cov
-pytest-homeassistant-custom-component==0.13.373
+pytest-homeassistant[bluetooth]==2026.12.3
+pytest-timeout
 ruff
-serialx
 tuya-device-handlers

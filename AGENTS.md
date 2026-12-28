@@ -16,7 +16,7 @@ A pytest unit-test suite lives in `tests/` (1093 tests, 99% branch coverage of `
 .venv/bin/python -m pytest -q
 ```
 
-`pyproject.toml` configures `testpaths=["tests"]`, `asyncio_mode="auto"`, and `addopts=["--disable-socket", "--allow-unix-socket", "--timeout=2"]`.
+`pyproject.toml` configures `testpaths=["tests"]`, `asyncio_mode="auto"`, and `addopts=["--disable-socket", "--allow-unix-socket", "--timeout=2", "-p no:respx"]`.
 
 ### Test conventions
 
@@ -25,7 +25,7 @@ A pytest unit-test suite lives in `tests/` (1093 tests, 99% branch coverage of `
 - Real `TuyaBLEDevice` + `TuyaBLECoordinator` are built in tests; the device's `send_datapoints` is stubbed so no BLE I/O occurs. Data points are driven via the public `TuyaBLEDataPoints.update_from_device`.
 - Entity classes register their coordinator listener in `async_added_to_hass()`, not `__init__` — call `await entity.async_added_to_hass()` before asserting on coordinator-triggered updates, or call the handler directly.
 - The descriptor registry in `device_registry.py` is pure: `get_registry`, `get_mapped_dp_ids` and descriptor validation are unit-tested directly. `get_product_info_by_ids`, `get_device_product_info`, `get_short_address` and `get_device_info` live in `entity.py` and are also unit-tested directly (via the `devices.py` shim in `test_devices.py`).
-- The `hass` fixture comes from `pytest-homeassistant-custom-component`; config-flow tests build flow objects directly and drive `async_step_*`, patching `config_flow.HASSTuyaBLEDeviceManager` and the protected `_qr_login_control` / `_qr_code` / `_qr_user_code` attributes with fakes. They are single-underscore attributes — there is no name mangling in `config_flow.py`.
+- The `hass` fixture comes from `pytest-homeassistant`; config-flow tests build flow objects directly and drive `async_step_*`, patching `config_flow.HASSTuyaBLEDeviceManager` and the protected `_qr_login_control` / `_qr_code` / `_qr_user_code` attributes with fakes. They are single-underscore attributes — there is no name mangling in `config_flow.py`.
 - Tests that mock `asyncio.create_task` or `asyncio.sleep` should use a module-level `pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")` and a `_close_task()` helper that calls `coro.close()` on the mocked coroutine to prevent unawaited-coroutine warnings from leaking into other tests via `gc.collect()`.
 - Most modules log at `debug`, and pytest's `caplog` does **not** capture `DEBUG` unless the level is raised. Every assertion against a debug message needs `caplog.at_level(logging.DEBUG)` (as a context manager, or `caplog.set_level(logging.DEBUG)` for the whole test) — the warning-level pattern in `test_protocol.py` does not transfer. Use `caplog.clear()` between two phases of one test, since the text accumulates.
 - Logging conventions for the integration: module-level `_LOGGER = logging.getLogger(__name__)`, lazy `%`-style formatting only (never f-strings, to match the existing call sites), `debug` for happy-path traces, `warning` for recoverable anomalies, `error` only where the user is shown a failure form. **Never log** `local_key`, `access_token`, `refresh_token`, `terminal_id`, `user_code`, QR tokens, or `endpoint`.

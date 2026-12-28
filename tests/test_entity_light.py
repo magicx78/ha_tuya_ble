@@ -364,6 +364,63 @@ async def test_turn_on_hs_color_no_brightness(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
     dp_color = device.datapoints[5]
     assert dp_color is not None
+    # Nothing is known about the brightness yet: full, not off.
+    assert dp_color.value == "0000000003e8"
+
+
+async def test_brightness_change_in_colour_mode_keeps_the_colour(
+    hass: HomeAssistant,
+) -> None:
+    """In colour mode the brightness lives in the colour data point."""
+    device, coordinator, product = build_context(hass)
+    entity = _make_entity(hass, device, coordinator, product)
+    add_dp(device, 2, TuyaBLEDataPointType.DT_ENUM, light.WORK_MODE_COLOUR)
+    add_dp(device, 5, TuyaBLEDataPointType.DT_STRING, "00b401f403e8")
+    entity.turn_on(brightness=51)
+    await hass.async_block_till_done()
+    dp_color = device.datapoints[5]
+    assert dp_color is not None
+    assert dp_color.value == "00b401f400c8"
+    assert device.datapoints[3] is None
+
+
+async def test_colour_wins_over_colour_temperature(hass: HomeAssistant) -> None:
+    """Both in one call must not leave the light in white mode."""
+    device, coordinator, product = build_context(hass)
+    entity = _make_entity(hass, device, coordinator, product)
+    entity.turn_on(hs_color=(180.0, 50.0), color_temp_kelvin=4000)
+    await hass.async_block_till_done()
+    dp_mode = device.datapoints[2]
+    assert dp_mode is not None
+    assert dp_mode.value == light.WORK_MODE_COLOUR
+    assert device.datapoints[4] is None
+
+
+async def test_colour_temperature_stays_on_the_device_scale(
+    hass: HomeAssistant,
+) -> None:
+    """The offered range matches the scale; values beyond it are clamped."""
+    device, coordinator, product = build_context(hass)
+    entity = _make_entity(hass, device, coordinator, product)
+    for kelvin, expected in (
+        (entity.min_color_temp_kelvin, 0),
+        (entity.max_color_temp_kelvin, 100),
+        (2000, 0),
+        (9000, 100),
+    ):
+        entity.turn_on(color_temp_kelvin=kelvin)
+        await hass.async_block_till_done()
+        dp_temp = device.datapoints[4]
+        assert dp_temp is not None
+        assert dp_temp.value == expected
+
+
+async def test_reported_brightness_is_clamped(hass: HomeAssistant) -> None:
+    """A report outside the mapped range stays within 0-255."""
+    device, coordinator, product = build_context(hass)
+    entity = _make_entity(hass, device, coordinator, product)
+    add_dp(device, 3, TuyaBLEDataPointType.DT_VALUE, 1200)
+    assert entity.brightness == 255
 
 
 # --- _get_color_data ---

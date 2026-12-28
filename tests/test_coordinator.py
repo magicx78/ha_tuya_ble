@@ -368,6 +368,21 @@ async def test_disconnect_schedules_delayed_transition(
     await coordinator.async_shutdown()
 
 
+async def test_disconnect_after_a_short_drop_is_scheduled_again(
+    hass: HomeAssistant,
+) -> None:
+    """A drop healed in time must not block marking later drops."""
+    coordinator, _ = _make_coord(hass)
+    coordinator._async_handle_connect()
+    coordinator._async_handle_disconnect()
+    coordinator._async_handle_connect()
+    assert coordinator._unsub_disconnect is None
+
+    coordinator._async_handle_disconnect()
+    assert coordinator._unsub_disconnect is not None
+    await coordinator.async_shutdown()
+
+
 async def test_second_disconnect_is_skipped(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:

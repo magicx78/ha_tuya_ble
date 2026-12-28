@@ -36,6 +36,10 @@ from .util import remap_value
 WORK_MODE_WHITE = 0
 WORK_MODE_COLOUR = 1
 
+# The colour temperature range the data point scale spans.
+MIN_MIREDS = 153
+MAX_MIREDS = 370
+
 
 @dataclass
 class TuyaBLELightMapping:
@@ -135,13 +139,24 @@ def get_mapping_by_device(device: TuyaBLEDevice) -> list[TuyaBLELightMapping]:
     return []
 
 
+def _to_ha_brightness(value: int, low: int, high: int) -> int:
+    """Scale a device brightness to 0-255, clamping reports outside its range."""
+    return min(255, max(0, round(remap_value(value, low, high, 0, 255))))
+
+
 class TuyaBLELight(TuyaBLEEntity, LightEntity):
     """Representation of a Tuya BLE Light."""
 
     entity_description: LightEntityDescription
 
-    _attr_min_mireds = 153
-    _attr_max_mireds = 370
+    # Home Assistant offers this range, so it has to match the scale below:
+    # its default minimum of 2000 K would map to a negative data point value.
+    _attr_min_color_temp_kelvin = color_util.color_temperature_mired_to_kelvin(
+        MAX_MIREDS
+    )
+    _attr_max_color_temp_kelvin = color_util.color_temperature_mired_to_kelvin(
+        MIN_MIREDS
+    )
 
     def __init__(
         self,
@@ -185,21 +200,17 @@ class TuyaBLELight(TuyaBLEEntity, LightEntity):
             color_data = self._get_color_data()
             if color_data is not None:
                 _h, _s, v = color_data
-                return round(remap_value(v, 0, 1000, 0, 255))
+                return _to_ha_brightness(v, 0, 1000)
 
         if self._mapping.brightness_dp_id == 0:
             return None
         datapoint = self.device.datapoints[self._mapping.brightness_dp_id]
         if datapoint is None:
             return None
-        return round(
-            remap_value(
-                int(datapoint.value),
-                self._mapping.brightness_min,
-                self._mapping.brightness_max,
-                0,
-                255,
-            )
+        return _to_ha_brightness(
+            int(datapoint.value),
+            self._mapping.brightness_min,
+            self._mapping.brightness_max,
         )
 
     @property
@@ -214,8 +225,8 @@ class TuyaBLELight(TuyaBLEEntity, LightEntity):
             int(datapoint.value),
             self._mapping.color_temp_min,
             self._mapping.color_temp_max,
-            self._attr_min_mireds,
-            self._attr_max_mireds,
+            MIN_MIREDS,
+            MAX_MIREDS,
             reverse=True,
         )
         return color_util.color_temperature_mired_to_kelvin(round(mireds))
@@ -250,6 +261,22 @@ class TuyaBLELight(TuyaBLEEntity, LightEntity):
             return ColorMode.BRIGHTNESS
         return ColorMode.ONOFF
 
+    def _requested_hs_color(self, kwargs: dict[str, Any]) -> tuple[float, float] | None:
+        """Return the colour to write, or None when the call needs no colour write.
+
+        In colour mode the brightness is part of the colour data point, and the
+        white brightness data point has no visible effect. A call that changes
+        only the brightness therefore rewrites the current colour.
+        """
+        if self._mapping.color_data_dp_id == 0:
+            return None
+        if ATTR_HS_COLOR in kwargs:
+            hs_color: tuple[float, float] = kwargs[ATTR_HS_COLOR]
+            return hs_color
+        if ATTR_BRIGHTNESS in kwargs and ATTR_COLOR_TEMP_KELVIN not in kwargs:
+            return self.hs_color
+        return None
+
     def turn_on(self, **kwargs: Any) -> None:
         """Turn on the light."""
         commands: list[dict[str, Any]] = []
@@ -261,7 +288,15 @@ class TuyaBLELight(TuyaBLEEntity, LightEntity):
                 "value": True,
             })
 
-        if ATTR_COLOR_TEMP_KELVIN in kwargs and self._mapping.color_temp_dp_id != 0:
+        # The device has a single work mode, so a colour wins over a colour
+        # temperature given in the same call.
+        hs_color = self._requested_hs_color(kwargs)
+
+        if (
+            hs_color is None
+            and ATTR_COLOR_TEMP_KELVIN in kwargs
+            and self._mapping.color_temp_dp_id != 0
+        ):
             if self._mapping.color_mode_dp_id != 0:
                 commands.append({
                     "dp_id": self._mapping.color_mode_dp_id,
@@ -273,9 +308,9 @@ class TuyaBLELight(TuyaBLEEntity, LightEntity):
             )
             value = round(
                 remap_value(
-                    mireds,
-                    self._attr_min_mireds,
-                    self._attr_max_mireds,
+                    min(MAX_MIREDS, max(MIN_MIREDS, mireds)),
+                    MIN_MIREDS,
+                    MAX_MIREDS,
                     self._mapping.color_temp_min,
                     self._mapping.color_temp_max,
                     reverse=True,
@@ -287,23 +322,22 @@ class TuyaBLELight(TuyaBLEEntity, LightEntity):
                 "value": value,
             })
 
-        if ATTR_HS_COLOR in kwargs and self._mapping.color_data_dp_id != 0:
+        if hs_color is not None:
             if self._mapping.color_mode_dp_id != 0:
                 commands.append({
                     "dp_id": self._mapping.color_mode_dp_id,
                     "dp_type": TuyaBLEDataPointType.DT_ENUM,
                     "value": WORK_MODE_COLOUR,
                 })
-            hs_color = kwargs[ATTR_HS_COLOR]
-            brightness = kwargs.get(ATTR_BRIGHTNESS, self.brightness or 0)
-            h = round(remap_value(hs_color[0], 0, 360, 0, 360))
+            # Full brightness while none is known: 0 would show no light at all.
+            brightness = kwargs.get(ATTR_BRIGHTNESS, self.brightness or 255)
+            h = round(hs_color[0])
             s = round(remap_value(hs_color[1], 0, 100, 0, 1000))
             v = round(remap_value(brightness, 0, 255, 0, 1000))
-            colorstr = f"{h:04x}{s:04x}{v:04x}"
             commands.append({
                 "dp_id": self._mapping.color_data_dp_id,
                 "dp_type": TuyaBLEDataPointType.DT_STRING,
-                "value": colorstr,
+                "value": f"{h:04x}{s:04x}{v:04x}",
             })
         elif ATTR_BRIGHTNESS in kwargs and self._mapping.brightness_dp_id != 0:
             value = round(

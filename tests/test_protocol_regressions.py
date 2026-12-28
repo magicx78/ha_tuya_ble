@@ -8,12 +8,14 @@ rather than a round trip.
 # pylint: disable=protected-access, redefined-outer-name
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import patch
 
 from bleak.exc import BleakError
 import pytest
 
+from custom_components.tuya_ble.tuya_ble import TuyaBLEDataPoint
 from custom_components.tuya_ble.tuya_ble.const import (
     PAIRING_REQUEST_LENGTH,
     TuyaBLECode,
@@ -38,12 +40,24 @@ async def h() -> ProtocolHarness:
     return harness
 
 
+def _known_datapoint(
+    h: ProtocolHarness,
+    dp_id: int,
+    dp_type: TuyaBLEDataPointType,
+    value: bytes | bool | int | str,
+) -> TuyaBLEDataPoint:
+    """Return a data point whose value the device has already confirmed."""
+    datapoint = h.device.get_or_create_datapoint(dp_id, dp_type, value)
+    datapoint.confirmed = True
+    return datapoint
+
+
 async def test_send_datapoints_v3_rejects_oversized_value(
     h: ProtocolHarness,
 ) -> None:
     """A value longer than the envelope's byte-sized length must be rejected."""
     h.device._protocol_version = 3
-    dp = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_RAW, b"")
+    dp = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_RAW, b"")
     dp.set_value_no_notify(b"\x00" * 256)
 
     with pytest.raises(TuyaBLEOutgoingDataLengthError):
@@ -55,7 +69,7 @@ async def test_send_datapoints_v3_rejects_oversized_dp_id(
 ) -> None:
     """A dp_id above 255 cannot be encoded in the envelope's byte-sized field."""
     h.device._protocol_version = 3
-    dp = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
+    dp = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
     # Re-key the point under an id the envelope cannot encode, which is the only
     # way an out-of-range id reaches the serializer.
     dp._id = 300
@@ -70,8 +84,8 @@ async def test_set_multiple_values_reverts_local_state_on_failure(
 ) -> None:
     """A rejected bulk send must not leave the local values at the new ones."""
     h.device._protocol_version = 3
-    first = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
-    second = h.device.get_or_create_datapoint(2, TuyaBLEDataPointType.DT_BOOL, True)
+    first = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
+    second = _known_datapoint(h, 2, TuyaBLEDataPointType.DT_BOOL, True)
 
     with (
         patch.object(h.device, "send_datapoints", side_effect=TuyaBLEDeviceError(0)),
@@ -88,7 +102,7 @@ async def test_set_multiple_values_rejects_old_protocol(
 ) -> None:
     """An unsupported protocol version is refused before any local value is written."""
     h.device._protocol_version = 2
-    dp = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
+    dp = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
 
     with pytest.raises(TuyaBLEDeviceError):
         await h.device.set_multiple_values({1: True})
@@ -101,7 +115,7 @@ async def test_set_multiple_values_skips_unknown_id(
 ) -> None:
     """An unknown dp id is reported rather than silently dropping the write."""
     h.device._protocol_version = 3
-    known = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
+    known = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
 
     with caplog.at_level(logging.WARNING):
         await h.device.set_multiple_values({99: True})
@@ -243,7 +257,7 @@ async def test_set_multiple_values_reverts_on_ble_write_failure(
 ) -> None:
     """A BLE-level failure must revert the local values too, not just a Tuya error."""
     h.device._protocol_version = 3
-    dp = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
+    dp = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
 
     with (
         patch.object(h.device, "send_datapoints", side_effect=BleakError()),
@@ -259,8 +273,8 @@ async def test_set_multiple_values_reverts_earlier_values_on_invalid_value(
 ) -> None:
     """A bad value later in the batch must not leave the earlier ones applied."""
     h.device._protocol_version = 3
-    toggle = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
-    raw = h.device.get_or_create_datapoint(2, TuyaBLEDataPointType.DT_RAW, b"")
+    toggle = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
+    raw = _known_datapoint(h, 2, TuyaBLEDataPointType.DT_RAW, b"")
 
     with (
         patch.object(h.device, "send_datapoints") as send,
@@ -278,8 +292,8 @@ async def test_set_multiple_values_reverts_earlier_values_on_conversion_error(
 ) -> None:
     """A value int() cannot coerce must not leave the batch half-applied."""
     h.device._protocol_version = 3
-    toggle = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
-    target = h.device.get_or_create_datapoint(2, TuyaBLEDataPointType.DT_VALUE, 0)
+    toggle = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
+    target = _known_datapoint(h, 2, TuyaBLEDataPointType.DT_VALUE, 0)
 
     with (
         patch.object(h.device, "send_datapoints") as send,
@@ -295,7 +309,7 @@ async def test_set_multiple_values_reverts_earlier_values_on_conversion_error(
 async def test_set_value_reverts_on_response_timeout(h: ProtocolHarness) -> None:
     """A write the device never acknowledges must not stay optimistic."""
     h.device._protocol_version = 3
-    dp = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, False)
+    dp = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_BOOL, False)
 
     with (
         patch("asyncio.wait_for", side_effect=TimeoutError),
@@ -303,4 +317,95 @@ async def test_set_value_reverts_on_response_timeout(h: ProtocolHarness) -> None
     ):
         await dp.set_value(True)
 
+    assert dp.value is False
+
+
+async def test_overlapping_failed_bulk_writes_restore_pre_write_value(
+    h: ProtocolHarness,
+) -> None:
+    """Overlapping bulk writes must not leave either one's optimistic value.
+
+    The bulk path shares the per-device write lock with the single-DP path
+    (issue #116), so a second batch waits for the first to finish — including
+    its rollback — instead of snapshotting values the device never accepted.
+    """
+    h.device._protocol_version = 3
+    dp = _known_datapoint(h, 1, TuyaBLEDataPointType.DT_VALUE, 0)
+    in_send = asyncio.Event()
+    fail = asyncio.Event()
+    sent_values: list[bytes | bool | int | str] = []
+
+    async def blocking_send(_dp_ids: list[int]) -> None:
+        sent_values.append(dp.value)
+        in_send.set()
+        await fail.wait()
+        raise TuyaBLEDeviceError(0)
+
+    with patch.object(h.device, "send_datapoints", new=blocking_send):
+        first = asyncio.create_task(h.device.set_multiple_values({1: 10}))
+        await in_send.wait()
+        second = asyncio.create_task(h.device.set_multiple_values({1: 20}))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert dp.value == 10
+
+        fail.set()
+        with pytest.raises(TuyaBLEDeviceError):
+            await first
+        with pytest.raises(TuyaBLEDeviceError):
+            await second
+
+    assert dp.value == 0
+    # Both batches really applied their own value before sending: a queued
+    # batch that was silently dropped would only ever record [10].
+    assert sent_values == [10, 20]
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_failed_first_write_leaves_the_value_unknown(
+    h: ProtocolHarness, bulk: bool
+) -> None:
+    """A data point created for a write that fails must not keep that value."""
+    h.device._protocol_version = 3
+    dp = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, True)
+
+    with (
+        patch.object(h.device, "send_datapoints", side_effect=TuyaBLEDeviceError(0)),
+        pytest.raises(TuyaBLEDeviceError),
+    ):
+        if bulk:
+            await h.device.set_multiple_values({1: True})
+        else:
+            await dp.set_value(True)
+    assert h.device.datapoints[1] is None
+
+    with patch.object(h.device, "send_datapoints"):
+        await dp.set_value(True)
+    assert h.device.datapoints[1] is dp
+
+    with (
+        patch.object(h.device, "send_datapoints", side_effect=TuyaBLEDeviceError(0)),
+        pytest.raises(TuyaBLEDeviceError),
+    ):
+        await dp.set_value(False)
+    assert dp.value is True
+
+
+async def test_device_report_confirms_a_pending_first_write(
+    h: ProtocolHarness,
+) -> None:
+    """A report arriving during a failing first write is kept."""
+    h.device._protocol_version = 3
+    dp = h.device.get_or_create_datapoint(1, TuyaBLEDataPointType.DT_BOOL, True)
+
+    async def report_then_fail(_dp_ids: list[int]) -> None:
+        dp.update_from_device(0, 0, TuyaBLEDataPointType.DT_BOOL, False)
+        raise TuyaBLEDeviceError(0)
+
+    with (
+        patch.object(h.device, "send_datapoints", new=report_then_fail),
+        pytest.raises(TuyaBLEDeviceError),
+    ):
+        await dp.set_value(True)
+    assert h.device.datapoints[1] is dp
     assert dp.value is False
